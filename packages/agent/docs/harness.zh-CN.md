@@ -7,7 +7,7 @@
 - **Harness API。** 用被动事件观察执行，用会等待完成的钩子改变 Harness 行为，包括上下文、请求、工具和运行边界。扩展建立在这些能力之上。
 - **可观测性。** 从整体运行到提供商请求/响应内部都能插桩，用于日志和链路追踪（如 OTel），且不经过钩子系统。
 - **界面模型。** 原子快照加实时事件流。不重放事件；重新连接时获取新快照。
-- **单写者。** 同一时刻严格只有一个 Harness 写入某个会话，由服务层保证。恢复时若发现交错写入导致的不可能状态，视为数据损坏。
+- **单写者，并行 ref。** 同一时刻严格只有一个 Harness 写入某个会话，由服务层保证；恢复时若发现交错写入导致的不可能状态，视为数据损坏。在这个单写者内部，一个会话可以拥有一个或多个 **ref**——即带名称、可移动的叶节点指针。每个 ref 同时最多运行一个操作，但可与同级 ref 并行运行，详见第 6 节。交互式使用始终只会看到默认 ref。
 - **兼容旧会话。** 现有会话文件无需修改即可打开，并恢复为空闲状态。会话条目类型和树语义不变。
 
 ## 非目标
@@ -23,27 +23,28 @@
 - **Session（会话）**：持久状态，即按顺序只追加的条目日志。同一日志提供两种视图：会话条目构成的树（对话状态）和 Harness 条目构成的编排历史。
 - **Session entry（会话条目）**：会话树中的条目（`message`、`compaction`、`leaf` 等）。通过 `parentId` 定义对话祖先关系，并出现在转录和模型上下文中。
 - **Harness entry（Harness 条目）**：用于异常终止后恢复运行的私有编排事实，例如操作开始、工具开始等。它与会话条目写入同一日志，但从不进入树：无父节点、永不成为叶节点、永不进入模型上下文，也不对外发出。
+- **Ref**：指向树中某个叶节点的具名可移动指针，以及在该指针上串行执行的工作：一个活动操作、各自的队列，以及由该叶节点之后路径推导出的持久配置。每个会话都有默认 ref `main`；嵌入方还可以创建更多 ref，详见第 6 节。
 
 执行相关术语：
 
-- **Operation（操作）**：一次运行、手动压缩或树导航。一个会话同时最多有一个活动操作；恢复时若日志中存在两个未匹配的操作开始，视为损坏。
+- **Operation（操作）**：在某个 ref 上执行的一次运行、手动压缩或树导航。每个 ref 同时最多有一个活动操作；恢复时若同一 ref 上存在两个未匹配的操作开始，视为损坏。
 - **Run（运行）**：从接受提示词开始，经过全部自动续接（工具调用、引导、后续消息、自动压缩），直到 Harness 再次空闲的完整过程。运行可持久化，也可跨进程重启。
 - **Step（步骤）**：一次生成（含重试）、由此得到的助手响应，以及响应请求的完整工具批次。一次运行由多个步骤组成。
 - **Generation（生成）**：一次计费的结果生成周期，可以是助手响应、压缩或分支摘要，也可能包含多次物理提供商请求。一个步骤可因重试包含多次生成。
 - **Checkpoint（检查点）**：步骤之间的安全点；在此消费排队消息、落地延迟写入并判断是否需要压缩。
-- **Deferred write（延迟写入）**：步骤执行期间请求的会话写入，例如钩子或应用追加自定义消息，或修改模型、思考级别和活动工具。立即写入可能把助手工具调用消息与其工具结果拆开，因此请求被接受时先持久记录，再在下一检查点应用。Harness 空闲时，同类写入立即应用。
+- **Deferred write（延迟写入）**：某个 ref 的步骤执行期间请求的会话写入，例如钩子或应用追加自定义消息，或修改模型、思考级别和活动工具。立即写入会把内容插到在途请求的末尾之前，不仅可能拆开助手工具调用消息及其工具结果，还会违反用于保持提供商 KV 缓存有效的“上下文只在末尾追加”不变量，详见第 5 节。因此，请求被接受时先持久记录，再在该 ref 的下一检查点应用。该 ref 空闲时，同类写入立即应用。
 - **Resume（恢复执行）**：在新进程中继续未完成的运行，可能从步骤中间开始。
 
 API 相关术语：
 
 - **Event（事件）**：被动的公开观察信号，不能改变执行，也不持久化或重放。
 - **Hook（钩子）**：需要等待完成的公开拦截点，可以转换或阻止执行。
-- **Snapshot（快照）**：当前 Harness 状态的原子捕获，并以无竞态方式衔接其后的每个事件，详见第 7 节。
+- **Snapshot（快照）**：当前 Harness 状态的原子捕获，并以无竞态方式衔接其后的每个事件，详见第 8 节。
 - **Config（配置）**：模型、思考级别、系统提示词、活动工具和资源。getter 返回最近接受的值；步骤进行中的 setter 会形成延迟写入，不影响正在执行的请求和工具批次。
 
 核心不变量：
 
-> 会话条目定义“对话是什么”；Harness 条目定义“Harness 做了什么以及先后顺序”。日志顺序决定编排历史，`parentId` 和叶条目决定分支；Harness 条目永不改变树拓扑。
+> 会话条目定义“对话是什么”；Harness 条目定义“Harness 做了什么以及先后顺序”。日志顺序决定编排历史，`parentId` 和每个 ref 的叶节点指针决定分支；Harness 条目永不改变树拓扑。
 
 ## 3. 架构
 
@@ -70,6 +71,8 @@ flowchart TD
 ## 4. 运行与步骤生命周期
 
 ### 运行状态
+
+状态以 ref 为单位：每个 ref 都独立处于 Idle、Running、Cancelling 或 Suspended 状态。Faulted 是例外——只要有一次追加失败，整个 Harness 及其全部 ref 都会进入故障状态，因为此后谁都无法再记录自身行为。
 
 ```mermaid
 stateDiagram-v2
@@ -162,14 +165,27 @@ flowchart TB
 由此可得：
 
 - Harness 条目可以在步骤中间追加，例如接受引导或延迟写入，而不影响树顺序。
-- 导航、压缩和分叉（第 12 节）只操作树；编排事实不会被压缩边界隐藏，也不会复制到分叉中。
+- 导航、压缩和分叉（第 13 节）只操作树；编排事实不会被压缩边界隐藏，也不会复制到分叉中。
 - 旧文件不含 Harness 条目，因此恢复为空闲状态。
 
 ### 持久化规则
 
 > 执行副作用前：追加一条意图记录，写明将发生什么以及将产生哪些 ID。副作用完成后：用这些 ID 把结果作为会话条目追加。
 
-不要求多记录原子性。日志的任何前缀都是有效状态：只有意图、没有结果表示正在执行或曾被中断；恢复流程按意图类型决定如何补完，详见第 11 节。
+不要求多记录原子性。日志的任何前缀都是有效状态：只有意图、没有结果表示正在执行或曾被中断；恢复流程按意图类型决定如何补完，详见第 12 节。
+
+### 上下文只在末尾追加
+
+> 在同一分支的连续请求之间，提供商上下文只会从末尾增长。若把内容插入上一次请求末尾之前，提供商的 KV 缓存会从插入点起失效，从而在不易察觉的情况下成倍增加 token 成本。
+
+这条不变量，而不只是工具调用的相邻性，解释了为何步骤中途的写入必须推迟到检查点：检查点应用写入并消费队列时，只在末尾追加，因此每次请求都能沿用已缓存的前缀。压缩是唯一有意为之的例外——它明确以一次完整缓存失效换取更小的上下文。
+
+运行过程中有两种传递内容的机制，契约有意不同：
+
+- **队列**承载对话意图：`steer` 和 `followUp` 在中止时失效，并把载荷返回给客户端以便重新排队；`nextRun` 会保留。会话条目在内容被消费的位置落盘，也就是模型第一次真正看到它的位置。
+- **延迟写入**承载事实：它们在中止后仍然保留，即使处于取消对账期间也会应用。两者都在被接受时持久化。
+
+自定义条目只有通过已注册的投影器才会进入提供商上下文（`entryProjectors`：在构建上下文时把自定义条目转换为上下文消息）；没有投影器时，它不会投影出任何内容，也无法影响缓存。由此还有两个要求：对已经进入上下文的条目，投影器输出必须在多次上下文构建之间保持稳定；若之后才注册投影器，既有条目会在其历史位置重新生效，从而造成一次缓存失效，应用需要自行承担这一影响。
 
 ### 预分配 ID
 
@@ -189,8 +205,16 @@ type ProvisionedMessage = ProvisionedEntry<MessageEntry>;
 interface HarnessEntryBase {
   id: string;
   seq: number;            // position in the chronological log
+  ref: string;            // the ref this record belongs to ("main" in a single-ref session)
   timestamp: string;
 }
+// Session entries carry no ref — the tree is shared between refs (common
+// prefixes), so a ref field would fake ownership that does not exist. Which
+// ref appended a session entry is derivable: a ref's operation appends a
+// chain from its anchor, so membership is parentId linkage into that chain —
+// one pass over the bounded tail, in seq order. Leaf records are the
+// exception: they carry ref explicitly, they ARE the per-ref pointer.
+// Old files: everything reads as "main".
 // Entries that belong to an operation carry runId: the id of that operation's
 // operation_started entry. Not on the base: queue_enqueued(nextRun) belongs to
 // no operation — it targets the next run, and can be accepted while idle.
@@ -200,7 +224,7 @@ interface HarnessEntryBase {
 // consumption, provisioned ids for structural results.
 interface OperationStartedEntry extends HarnessEntryBase {
   type: "operation_started";
-  sourceLeafId: string | null;      // branch anchor at acceptance
+  sourceLeafId: string | null;      // the ref's leaf at acceptance
   intent:
     | {
         kind: "run";
@@ -263,7 +287,10 @@ interface OperationFinishedEntry extends HarnessEntryBase {
 // session entry committing closes the cycle. Validation: attempt numbers are
 // consecutive within each gap between session entries (a gap is always
 // single-purpose — compaction either commits its entry, closing the gap,
-// or fails the run).
+// or fails the run). All positional rules are per ref: "newest session
+// entry" means the newest session entry chained by this ref's operation
+// (parentId membership, see above) — the per-ref partition is what makes
+// positional reduction safe under interleaved refs.
 interface GenerationStartedEntry extends HarnessEntryBase {
   type: "generation_started";
   runId: string;
@@ -289,10 +316,11 @@ interface ToolStartedEntry extends HarnessEntryBase {
 // steer()/followUp()/nextRun() acceptance. The message payload (any
 // AgentMessage that converts to a user LLM message) travels here; the session
 // entry appears at the consumption point. Steer/follow-up items resolve within
-// their run. Next-run items are consumed by the next run-kind operation,
-// embedded in its operation_started initialMessages; compaction and navigation
-// pass through without consuming. Pending items therefore always sit after the
-// last run-kind operation_started — recovery never scans further back.
+// their run. Next-run items are consumed by the next run-kind operation on the
+// same ref, embedded in its operation_started initialMessages; compaction and
+// navigation pass through without consuming. Pending items therefore always
+// sit after the ref's last run-kind operation_started — recovery never scans
+// further back.
 interface QueueEnqueuedEntry extends HarnessEntryBase {
   type: "queue_enqueued";
   queue: "steer" | "followUp" | "nextRun";
@@ -320,16 +348,16 @@ interface WriteDeferredEntry extends HarnessEntryBase {
 
 恢复时若发现以下任一情况，会把日志判定为损坏：
 
-- 最多只能有一个未匹配的 `operation_started`
-- 操作事件必须引用现有操作；结束/取消不能早于开始
-- 两个会话条目之间的尝试编号必须从 1 连续递增
+- 每个 ref 最多只能有一个未匹配的 `operation_started`
+- 操作事件必须引用同一 ref 中的现有操作；结束/取消不能早于开始
+- 同一 ref 的两个会话条目之间，尝试编号必须从 1 连续递增
 - 工具调用标识必须唯一，且对应助手条目存在
 - 预分配 ID 不得与不同内容冲突
-- 活动运行的光标只能通过该运行自身的追加操作移动
+- 一个 ref 的活动运行只能通过该运行自身的追加操作移动光标
 
 ### SessionTree
 
-`SessionTree` 是新增的日志树视图契约。`Session` 同时实现它和下文的日志接口。`harness.session`（第 6 节）是 Harness 持有的 `SessionTree`，步骤进行中会延迟写入；立即追加会把助手工具调用与结果拆开，形成提供商拒绝、分支也不应包含的顺序。独立 `Session` 的写入仍立即应用。
+`SessionTree` 是新增的日志树视图契约。`Session` 同时实现它和下文的日志接口。每个 ref 都公开各自的 Harness 托管 `SessionTree` 视图（`ref.session`；`harness.session` 是 `main` 的视图）：分支范围读取默认从该 ref 的叶节点开始，追加内容串接到该叶节点，且该 ref 有步骤运行时写入会延迟。立即追加会把内容插到在途请求末尾之前，破坏工具调用相邻性和“上下文只在末尾追加”不变量。一个 ref 的视图不会仅因另一个 ref 正忙就延迟写入。独立 `Session` 的写入仍立即应用。
 
 ```ts
 /** Filters and paging. Omit type to match every entry. */
@@ -343,7 +371,7 @@ interface EntryQuery {
 
 /** Where a branch scan starts and stops. Defaults: the whole path, leaf to root. */
 interface BranchBounds {
-  /** Leaf end of the path. Default: active leaf. Needed to query another branch or an old compaction tail. */
+  /** Leaf end of the path. Default: the view's ref leaf. Needed to query another branch or an old compaction tail. */
   start?: string;
   /** Scan ends after the first matching entry, inclusive. */
   stopAtType?: SessionTreeEntry["type"];
@@ -357,8 +385,13 @@ interface SessionTree<TMetadata extends SessionMetadata = SessionMetadata> {
   getEntry(id: string): Promise<SessionTreeEntry | undefined>;
   getLeafId(): Promise<string | null>;
   getStats(): Promise<SessionStats>;
+
+  // Global facts — latest-wins records outside the tree, not branch-scoped.
+  // Setter naming is deliberate: "append" is reserved for tree writes.
   getName(): Promise<string | undefined>;
+  setName(name: string): Promise<string>;
   getLabel(id: string): Promise<string | undefined>;
+  setLabel(targetId: string, label: string | undefined): Promise<string>;
 
   /** Session-wide: all branches, log order. */
   findEntries(query?: EntryQuery): Promise<SessionTreeEntry[]>;
@@ -378,8 +411,6 @@ interface SessionTree<TMetadata extends SessionMetadata = SessionMetadata> {
   // event handlers at any point.
   appendMessage(message: AgentMessage): Promise<string>;   // includes custom app message types
   appendCustomEntry(customType: string, data?: unknown): Promise<string>;
-  appendLabel(targetId: string, label: string | undefined): Promise<string>;
-  appendSessionName(name: string): Promise<string>;
 
   /** Writes accepted but not yet applied, in acceptance order. Empty on standalone Session. */
   getPendingWrites(): { id: string; entry: SessionTreeEntry }[];
@@ -409,46 +440,68 @@ class Session<TMetadata> implements SessionTree<TMetadata> {
 
   /** Typed harness-entry queries, same shape as the tree finders. SQLite
       serves them from an indexed harness-entry table. */
-  findHarnessEntries(query?: { type?: HarnessEntry["type"]; runId?: string; afterSeq?: number; order?: "newestFirst" | "oldestFirst"; limit?: number }): Promise<HarnessEntry[]>;
+  findHarnessEntries(query?: { type?: HarnessEntry["type"]; ref?: string; runId?: string; afterSeq?: number; order?: "newestFirst" | "oldestFirst"; limit?: number }): Promise<HarnessEntry[]>;
   findHarnessEntry(query?): Promise<HarnessEntry | undefined>;   // limit 1
 }
 ```
 
-无论会话多长，恢复读取都有界：通过索引查找最新 `operation_started`/`operation_finished` 定位活动操作；恢复所需的尝试次数、工具开始、待处理队列项和延迟写入都位于操作开始之后，可用范围扫描取得。下一运行的待处理项不会早于最近一次运行类型的 `operation_started`，因为接受运行时会消费它们。SQLite 把操作类型存为列，因此定位只需索引查找。
+无论会话多长，每个 ref 的恢复读取都有界：通过索引查找该 ref 最新的 `operation_started`/`operation_finished` 定位活动操作；恢复所需的尝试次数、工具开始、待处理队列项和延迟写入都位于操作开始之后，并按 ref 过滤后用范围扫描取得。下一运行的待处理项不会早于该 ref 最近一次运行类型的 `operation_started`，因为接受运行时会消费它们。SQLite 把 ref 和操作类型存为列，因此定位只需索引查找。
 
 对现有契约的修改：
 
 - 删除 `getPathToRootOrCompaction()` 和 `getBranch()`，由 `findEntriesOnBranch` 取代，同时删除 JSONL 与 SQLite 后端重复的遍历逻辑。
 - 基于 finder 重写 `buildContext()`：用一次带 `stopAtType: "compaction"` 的分支扫描；如果压缩条目早于嵌入尾部机制，再执行旧式尾部扫描。
-- 配置推导移出 `buildContext()`：模型、思考级别和活动工具通过 `findEntryOnBranch` 点查询取得，跨压缩边界仍然正确。
+- 配置推导移出 `buildContext()`：模型、思考级别和活动工具通过 `findEntryOnBranch` 点查询取得，跨压缩边界仍然正确；它也天然按 ref 生效，因为每个 ref 都从自己的叶节点发起查询。
+- 标签和会话名称从树中移除：`LabelEntry` 和 `SessionInfoEntry` 记录不再有 `parentId`，而作为树外的全局“最新值生效”事实存在（单写者保证日志顺序可以作为有效的最终写入顺序）。它们不再出现在分支查询中；读取旧式树条目时会自动转换。分叉处理见第 13 节。
+- 叶记录新增 `ref`；一个会话为每个 ref 保存一个叶节点指针。字段缺失时视为 `main`，旧文件即按此方式读取。
 - `custom_message` 条目读取时转换为自定义智能体消息，并从写入路径淘汰该条目类型。
 - 删除 `getStorage()`：外部无法取得原始存储，全部写入都经过 `Session`，从而维持日志格式假设的单写者。
 - JSONL 升级为格式 v4：仍是同一文件、每行一个 JSON 对象，只是会交错写入 Harness 条目。v3 文件无需修改即可加载，Harness 条目为零并恢复为空闲。
 
-存储后端只实现追加、读取和 finder 查询，不了解操作、队列或恢复语义，详见第 13 节。
+存储后端只实现追加、读取和 finder 查询，不了解操作、队列或恢复语义，详见第 14 节。
 
-## 6. 公开 API
+## 6. Ref
+
+**Ref** 是指向树中某个叶节点的具名可移动指针，以及在该指针上串行执行的工作。它可以理解为 Git 分支与其工作树的结合：名称附着在某个位置上，可随新工作向前推进，也可移到任意位置而不重写历史；同一 ref 同时最多运行一个操作，就像 Git 不允许在两个工作树中检出同一分支。Git 用户还需扩展一个直觉：导航可以把 ref 移到**任意**条目，类似 `git reset`，而不只是向前移动。
+
+```text
+tree (shared, append-only)              refs
+a ── b ── c ── d                        main → d
+      └── e ── f                        slack:1719432.0021 → f
+```
+
+- 每个会话都有默认 ref **`main`**。`AgentHarness` 直接实现 ref 接口（第 7 节），因此 `harness.prompt(...)` 就是 `main` 的 prompt。交互式 Pi 永远不会创建第二个 ref；单一活动分支、从上次位置恢复以及 `/tree` 等使用方式都不会改变。
+- 嵌入方可以用外部标识创建 ref：例如 Slack 频道对应“会话 + `main`”，每个线程以被提及的条目为锚点建立一个 ref；每封邮件线程也可对应一个 ref。平台 UI 本身就是 ref 选择器，不需要客户端抽象浏览 ref，也无需向最终用户暴露这个术语。
+- 每个 ref 独立拥有：叶节点、一个活动操作、`steer`/`followUp`/`nextRun` 队列、待处理延迟写入，以及自己的持久配置视图。模型、思考级别和活动工具都从该 ref 叶节点之后的路径点查询得到，因此两个 ref 可以互不知情地使用不同模型。Harness 级共享内容包括工具实现、资源、流选项和重试策略：注册表与运行时能力共享，激活状态则按 ref 持久并锚定在分支上。
+- Ref 是指针，不是容器。删除 ref 只移除名称，不删除任何条目。两个 ref 指向同一条目时，会在下一次追加后分叉。`navigateTree` 只移动一个 ref。
+- 多个 ref 可在同一个 Harness 中并行运行：共用一个写者和一份日志，记录交错写入并按 `ref` 分区。跨进程并发仍不在范围内；同一会话的全部流量都应路由到持有该 Harness 的进程。
+- 崩溃后，每个存在未完成操作的 ref 都会独立恢复为挂起状态；`create()` 会返回全部此类 ref，详见第 7 节。
+
+**为何 ref 本身不是树。** Harness 条目有意只携带 `ref`，不带父指针。同一 ref 内部的操作是串行的，且只有一个写者，因此按 ref 过滤后，日志顺序就是因果顺序。再增加父指针只会重复 `ref` 加追加顺序已经表达的信息，并额外引入“父节点存在、链条不分叉、链条属于该操作”等校验面，却没有消费者。只有当顺序不再可靠时，父子关系才有价值，例如允许多个写者并发写入同一 ref（本设计明确排除），或在没有全序的情况下复制数据，详见第 17 节。
+
+## 7. 公开 API
 
 ```ts
 const { harness, suspended } = await AgentHarness.create({ session, models, model, ... });
 
-if (suspended) {
-  await harness.resume();   // or harness.abort()
+for (const s of suspended) {
+  await harness.ref(s.ref)!.resume();   // or .abort(); interactive pi: 0 or 1, always "main"
 }
 await harness.prompt("...");
 ```
 
-现有接口保留。新增内容包括：用 `create()` 替代构造函数；用 `resume()` 继续挂起操作；`watch()` 提供快照（第 7 节）；`hooks`/`events` 取代 `on()`/`subscribe()`（第 8、9 节）。
+现有接口保留。新增内容包括：用 `create()` 替代构造函数；用 `resume()` 继续挂起操作；`watch()` 提供快照（第 8 节）；`hooks`/`events` 取代 `on()`/`subscribe()`（第 9、10 节）。操作接口被提取为 `AgentRef`，而 `AgentHarness` 为 `main` 实现这套接口。操作接口只有一份定义。
 
 ```ts
 interface AgentHarnessOptions {
   session: Session;
   /** Provider collection for all requests: steps, compaction, branch summaries. */
   models: Models;
-  /** model, thinkingLevel, activeToolNames: initial values only. If the session's active
-      branch has persisted config entries, the session wins; these apply to fresh sessions
-      or branches without config history. An unresolvable persisted model surfaces in
-      suspended.missing / falls back with a warning, mirroring the old coding agent. */
+  /** model, thinkingLevel, activeToolNames: initial values only. If a ref's
+      branch has persisted config entries, the session wins; these apply to fresh
+      sessions and refs without config history. An unresolvable persisted model
+      surfaces in suspended[].missing / falls back with a warning, mirroring the
+      old coding agent. */
   model: Model<any>;
   thinkingLevel?: ThinkingLevel;
   tools?: TTool[];
@@ -473,17 +526,17 @@ interface AgentHarnessOptions {
   convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 }
 
-class AgentHarness {
-  /** Opens the session log, restores state, starts no effects. Replaces the constructor. */
-  static create(options: AgentHarnessOptions): Promise<{
-    harness: AgentHarness;
-    suspended: SuspendedOperation | null;
-  }>;
+/** The operation surface of one ref. AgentHarness implements it for main;
+    harness.ref(name) returns the same surface for any other ref. */
+interface AgentRef {
+  readonly name: string;              // "main" on the harness itself
+  getLeafId(): Promise<string | null>;
 
   // Operations. Never throw — they resolve with a result value in every case
   // (see "Results, not exceptions" below). Message forms mirror Agent: any
   // AgentMessage accepted here (and by the queues) must convert to a user LLM
-  // message via convertToLlm; validated at acceptance.
+  // message via convertToLlm; validated at acceptance. At most one operation
+  // is active per ref; operations on different refs run concurrently.
   prompt(text: string, images?: ImageContent[]): Promise<RunResult>;
   prompt(message: AgentMessage | AgentMessage[]): Promise<RunResult>;   // e.g. sendMessage triggerTurn
   skill(name: string, additionalInstructions?: string): Promise<RunResult>;
@@ -491,16 +544,17 @@ class AgentHarness {
   compact(options?: { customInstructions?: string; settings?: Partial<CompactionSettings> }): Promise<CompactionRunResult>;
   navigateTree(targetId: string, options?: NavigateTreeOptions): Promise<NavigationRunResult>;
 
-  /** New. Continue the suspended operation to its durable end. */
+  /** New. Continue this ref's suspended operation to its durable end. */
   resume(): Promise<ResumeResult>;
 
-  /** Existing. Now durable: cancellation is recorded before effects are signalled; returns without waiting for reconciliation. No-op while idle. */
+  /** Existing. Now durable: cancellation is recorded before effects are signalled; returns without waiting for reconciliation. No-op while this ref is idle. */
   abort(): Promise<AbortResult>;
 
-  // Queues (existing) — now durable on resolve. Payloads are AgentMessage:
-  // user messages and custom extension messages (sendMessage deliverAs).
-  // As with prompt(), every AgentMessage must convert to a user LLM message
-  // via convertToLlm; validated at acceptance.
+  // Queues (existing) — now durable on resolve, and per ref (nextRun included:
+  // consumed by this ref's next run). Payloads are AgentMessage: user messages
+  // and custom extension messages (sendMessage deliverAs). As with prompt(),
+  // every AgentMessage must convert to a user LLM message via convertToLlm;
+  // validated at acceptance.
   steer(text: string, images?: ImageContent[]): Promise<QueueResult>;     // requires active run
   steer(message: AgentMessage): Promise<QueueResult>;
   followUp(text: string, images?: ImageContent[]): Promise<QueueResult>;  // requires active run
@@ -508,19 +562,46 @@ class AgentHarness {
   nextRun(text: string, images?: ImageContent[]): Promise<QueueResult>;   // any time; was nextTurn()
   nextRun(message: AgentMessage): Promise<QueueResult>;
 
-  // Idle coordination
+  // Idle coordination — this ref's idleness.
   waitForIdle(): Promise<void>;              // existing
   runWhenIdle(callback): Promise<void>;      // new; runtime-only, not durable
 
-  // Config — getters return latest accepted value; setters mid-step become deferred writes.
-  // Persisted + branch-anchored: model, thinkingLevel, activeTools (they are session entries;
-  // create() and navigateTree() restore them). Everything else is runtime-only, owned by the
-  // app, reconstructed at create().
-  getModel() / setModel(model)                    // persisted
-  getThinkingLevel() / setThinkingLevel(level)    // persisted
-  getTools() / setTools(tools, activeToolNames?)  // implementations runtime-only; the new active
-                                                  // set (all tools unless names given) is persisted
-  getActiveTools() / setActiveTools(toolNames)    // persisted; unknown names reject
+  // Persisted, branch-anchored config — per ref by construction: session
+  // entries on the path behind this ref's leaf, restored by point queries.
+  // Setters mid-step become deferred writes on this ref.
+  getModel() / setModel(model)
+  getThinkingLevel() / setThinkingLevel(level)
+  getActiveTools() / setActiveTools(toolNames)    // unknown names reject
+
+  /** This ref's SessionTree view (section 5): branch reads default to this
+      ref's leaf, appends chain to it, writes defer while this ref runs.
+      Replaces appendMessage(). */
+  session: SessionTree;
+
+  /** Scoped: this ref's transcript, run state, queues, and events (section 8). */
+  watch(): Promise<{ snapshot: RefSnapshot, start, unsubscribe }>;
+}
+
+class AgentHarness implements AgentRef {
+  /** Opens the session log, restores state, starts no effects. Replaces the
+      constructor. One suspended entry per ref with an unfinished operation. */
+  static create(options: AgentHarnessOptions): Promise<{
+    harness: AgentHarness;
+    suspended: SuspendedOperation[];
+  }>;
+
+  // Ref management. Names are app-chosen keys ("slack:1719432.0021").
+  ref(name: string): AgentRef | undefined;             // lookup, never creates
+  createRef(name: string, at: string | null): Promise<RefResult>;   // anchor at an entry or root
+  deleteRef(name: string): Promise<RefResult>;         // pointer only; rejected while its
+                                                       // operation is active or suspended;
+                                                       // "main" cannot be deleted
+  refs(): RefInfo[];
+
+  // Harness-global config — registries and runtime capabilities, shared by
+  // all refs. Tool implementations are code and cannot persist; the active
+  // set (names) is what persists, per ref.
+  getTools() / setTools(tools, activeToolNames?)  // registry; active set applies to main
   getResources() / setResources(resources)
   getStreamOptions() / setStreamOptions(streamOptions)
   getRetryPolicy() / setRetryPolicy(policy)            // new
@@ -528,19 +609,29 @@ class AgentHarness {
   getSteeringMode() / setSteeringMode(mode)
   getFollowUpMode() / setFollowUpMode(mode)
 
-  /** New. The harness-owned SessionTree (section 5): reads pass through; writes defer while running. Replaces appendMessage(). */
-  session: SessionTree;
+  /** Session-wide observer: refs inventory snapshot plus the unfiltered event
+      stream (section 9). No transcripts — compose with ref.watch() per ref. */
+  watchSession(): Promise<{ snapshot: SessionSnapshot, start, unsubscribe }>;
 
-  /** New. Detach cleanly — see semantics below. Does not abort the operation; it stays resumable. */
-  close(): Promise<void>;
-
-  // New — sections 7, 8, 9. Replace subscribe() and on().
-  watch(): Promise<{ snapshot, start, unsubscribe }>;
+  // Harness-global; every hook/event payload carries ref (sections 9, 10).
   hooks: ...;
   events: ...;
+
+  /** New. Detach cleanly — see semantics below. Does not abort operations; they stay resumable. */
+  close(): Promise<void>;
 }
 
+interface RefInfo {
+  name: string;
+  leafId: string | null;
+  run: null | { id: string; kind: "run" | "compaction" | "navigation";
+                status: "running" | "suspended" | "cancelling" };
+}
+
+type RefResult = { ok: true; ref: AgentRef } | { ok: false; outcome: "rejected"; error: ErrorInfo };
+
 interface SuspendedOperation {
+  ref: string;
   kind: "run" | "compaction" | "navigation";
   id: string;
   startedAt: string;
@@ -618,29 +709,29 @@ if (!result.ok) {
 render(result.finalMessage);
 ```
 
-拒绝原因（`error.code`）：`busy`、`suspended_pending`、`no_active_run`（空闲时调用 steer/follow-up）、`nothing_to_resume`、`missing_identities`（存在 `suspended.missing` 时恢复）、`invalid_message`（无法转换为用户消息）、`unknown_skill`、`unknown_template`、`unknown_target`、`nothing_to_compact`、`closed`、`faulted`（调用时 Harness 已故障）。
+拒绝原因（`error.code`）：`busy`（当前 ref 正忙）、`suspended_pending`、`no_active_run`（该 ref 空闲时调用 steer/follow-up）、`nothing_to_resume`、`missing_identities`（存在 `missing` 时恢复）、`invalid_message`（无法转换为用户消息）、`unknown_skill`、`unknown_template`、`unknown_target`、`unknown_ref`、`ref_exists`、`invalid_ref`（`createRef` 使用了未知锚点或保留名称）、`nothing_to_compact`、`closed`、`faulted`（调用时 Harness 已故障）。
 
 拒绝不等同于 `outcome: "failed"`：`failed` 是持久事实，运行已经发生、可能产生费用，并记录了结束；拒绝表示根本没有事实，没有任何位置出现 runId、没有事件，也没有可恢复内容。调用方处理方式也不同：被拒绝应修正调用或等待；失败表示运行已经结束，应显示错误。故障也不同：修复底层原因后操作可能仍可恢复，声称其已终止会歪曲日志事实。
 
 签名中未直接体现的语义：
 
-- `prompt()`/`skill()`/`promptFromTemplate()` 在运行达到持久结束时完成；有答案时由 `finalMessage` 携带。自动压缩失败或重试耗尽时以 `outcome: "failed"` 完成，不会伪造助手消息作为返回值；转录仍会在自然位置记录错误助手消息。存在其他活动或挂起操作时返回 `rejected`，挂起操作必须先显式恢复或中止。
-- `steer()`/`followUp()`/`nextRun()` 在消息被持久接受时完成，而不是消费时。消费规则见第 5 节 `QueueEnqueuedEntry`：steer/follow-up 在所属运行内消费；next-run 项由下一运行消费，并放在初始消息前。运行开始记录一旦存在，其初始消息就保证最终追加，必要时由恢复流程完成，即使运行随后被取消，已接受内容也不会悄然丢失。希望自行保管内容的客户端可组合使用 `prompt(messages[])`。
+- `prompt()`/`skill()`/`promptFromTemplate()` 在运行达到持久结束时完成；有答案时由 `finalMessage` 携带。自动压缩失败或重试耗尽时以 `outcome: "failed"` 完成，不会伪造助手消息作为返回值；转录仍会在自然位置记录错误助手消息。当前 ref 存在活动或挂起操作时返回 `rejected`，挂起操作必须先显式恢复或中止。其他 ref 不受影响。
+- `steer()`/`followUp()`/`nextRun()` 在消息被持久接受时完成，而不是消费时。消费规则见第 5 节 `QueueEnqueuedEntry`：steer/follow-up 在所属运行内消费；next-run 项由同一 ref 的下一运行消费，并放在初始消息前。运行开始记录一旦存在，其初始消息就保证最终追加，必要时由恢复流程完成，即使运行随后被取消，已接受内容也不会悄然丢失。希望自行保管内容的客户端可组合使用 `prompt(messages[])`。
 - Bash 执行不属于队列项：`!cmd` 和 `!!cmd` 的结果通过 `session.appendMessage()` 追加到转录；空闲时立即写入，运行中成为延迟写入。两者都会持久化并显示；`!!` 设置 `excludeFromContext`，默认 `convertToLlm` 会把它排除在提供商上下文外。
 - 持久配置通过分支点查询恢复，例如 `findEntryOnBranch("model_change")`。压缩只截断消息上下文，不截断配置历史；压缩边界之前的配置条目仍然有效。当前 `buildContext` 在重载时会丢失这些信息，旧 coding-agent 通过重放完整路径正确处理。
 - 对挂起操作调用 `abort()` 会记录取消并完成对账，不再执行提供商或工具工作。
 - 重试分两层：`streamOptions.maxRetries` 处理一次请求内部的提供商传输重试；`retry: RetryPolicy` 处理 Harness 跨失败请求的重试，并持久记录尝试次数。
-- 通过 `harness.session` 接受的延迟写入按接受顺序在下一检查点应用。接受和应用均可观察，并通过预分配条目 ID 关联：接受时触发待写事件，配置 getter 也立即更新，快照显示待写项；应用时在检查点用同一 ID 发出正常条目事件。Harness 不暴露原始存储；有活动 Harness 时直接写存储违反契约。
+- 通过 `harness.session` 接受的延迟写入按接受顺序在下一检查点应用。接受和应用均可观察，并通过预分配条目 ID 关联：接受时触发待写事件，配置 getter 也立即更新，快照显示待写项；应用时在检查点用同一 ID 发出正常条目事件，详见第 9 节。Harness 不暴露原始存储；有活动 Harness 时直接写存储违反契约。
 - 已故障 Harness 的全部调用都返回 `{ ok: false, outcome: "rejected", error: { code: "faulted" } }`。这里是 rejected 而非 faulted，因为本次调用没有启动任何操作。
 - `close()`：拒绝后续调用，向进行中的提供商/工具副作用发信号但不记录持久取消，等待当前追加结束，丢弃迟到的副作用结果并释放写者声明。活动运行会像崩溃后一样恢复为挂起状态，日志无需关闭记录。
 - 每个会话只能有一个活动 `AgentHarness`；对已有活动 Harness 的会话调用 `create()` 属于服务层错误。SQLite 会拒绝，JSONL 无法检测。
 
-## 7. 快照与订阅
+## 8. 快照与订阅
 
 界面需要当前状态以及此后的每一项变化，中间不能有空档，也包括传输空档：代理 Harness 的服务器必须先把快照交给客户端，再让任何事件上网。`watch()` 在消费者启用交付前会缓冲事件：
 
 ```ts
-const { snapshot, start, unsubscribe } = await harness.watch();
+const { snapshot, start, unsubscribe } = await ref.watch();   // harness.watch() = main's
 
 await send(client, { kind: "snapshot", snapshot });      // snapshot is on the wire
 start((event) => send(client, event));                   // flush buffer in order, then go live
@@ -648,9 +739,12 @@ start((event) => send(client, event));                   // flush buffer in orde
 
 `watch()` 原子捕获快照并开始缓冲。`start(listener)` 按顺序刷新缓冲事件，然后切换到实时交付。每个事件严格按顺序交付一次，不需要序列号，也不存在注册竞态。`unsubscribe()` 无论在 `start()` 前后调用，都会取消订阅并丢弃缓冲。
 
+`watch()` 的作用域是单个 **ref**：只包含该 ref 的转录、运行状态、队列、待处理写入和事件。Slack 线程的渲染器只会看到自己的线程，兄弟 ref 完全不可见，`RefSnapshot` 中也没有 ref 清单。会话级观察器是 `harness.watchSession()`：其快照只包含 ref 清单，即每个 ref 的 `RefInfo` 和挂起详情，不含转录；事件流则是不加过滤的完整流。仪表盘可以组合使用：`watchSession()` 提供总览，为每个打开的线程调用 `ref.watch()`。
+
 ```ts
-interface AgentHarnessSnapshot {
-  // Transcript: the active branch, oldest first (the context window plus
+interface RefSnapshot {
+  ref: string;
+  // Transcript: this ref's branch, oldest first (the context window plus
   // its compaction entry; UIs page further history via session queries)
   transcript: SessionTreeEntry[];
   leafId: string | null;
@@ -684,35 +778,42 @@ interface AgentHarnessSnapshot {
   queues: { steer: AgentMessage[]; followUp: AgentMessage[]; nextRun: AgentMessage[] };
   pendingWrites: { id: string; entry: SessionTreeEntry }[];
 
+  faulted: boolean;   // harness-wide; mirrored into every ref snapshot
+}
+
+interface SessionSnapshot {
+  refs: (RefInfo & {
+    suspended?: SuspendedOperation;   // resume/abort offer data, per ref
+  })[];
   faulted: boolean;
 }
 ```
 
-- 配置（模型、思考级别、活动工具、资源和流选项）不放入快照；getter 始终是最新值，配置事件会通知界面重新读取，保持单一事实来源。
+- 配置（模型、思考级别、活动工具、资源和流选项）不放入快照；getter 始终是最新值，第 9 节的配置事件会通知界面重新读取，保持单一事实来源。
 - `streamingMessage` 和 `runningTools` 让步骤中途接入的界面立即渲染：前者是部分助手消息，后者是每个运行工具的最新部分结果，等同于从 `message_update`/`tool_update` 事件累积出的状态。
 - 快照中存在 `suspended` 运行时，界面应提供恢复或中止选项。
 - 重新连接就是再次调用 `watch()`。连接仍存活的 Harness 时，新快照包含实时进度；只有进程死亡才丢失这些内容。恢复后的 Harness 没有部分流或运行工具，快照改为显示挂起运行；持久转录仍然完整。传输断线后的存续由服务层处理。
-- 监听器接收第 8 节的完整事件词汇，与 `harness.events` 相同。`harness.events.on(type, ...)` 是同一事件的分类订阅，只提供实时事件，不含快照和缓冲。
+- Ref watcher 接收第 9 节的完整事件词汇，但只保留所属 ref 的事件；`watchSession()` 和 `harness.events.on(type, ...)` 接收不加过滤的全部事件。`events.on` 只提供实时事件，不含快照和缓冲。
 - 各 watcher 相互独立，都有自己的缓冲和 `start()` 门槛。
 - 从不调用 `start()` 的 watcher 会无限缓冲；放弃时务必调用 `unsubscribe()`。
 
-## 8. 事件
+## 9. 事件
 
 一条扁平事件流，由 `harness.events.on(type, listener)` 与 `watch()` 共享。
 
 保证：
 
-- 被动：事件不能改变执行。`watch()` 或 `events.on` 的监听器抛错会被捕获，并通过 `handler_error` 事件和遥测报告，与钩子处理器错误共用通道，绝不写 stdio。监听器处理 `handler_error` 时再次抛错，只报遥测，不重复发事件。
+- 被动：事件不能改变执行。`watch()` 或 `events.on` 的监听器抛错会被捕获，并通过 `handler_error` 事件和遥测报告，与第 10 节的钩子处理器错误共用通道，绝不写 stdio。监听器处理 `handler_error` 时再次抛错，只报遥测，不重复发事件。
 - 有序：流和推送监听器都按进程顺序交付，顺序完全一致。
 - 不持久化、不重放；重新连接即创建新的 `watch()`。
 - 报告持久事实的事件（`message_end`、`entry_added`、`run_end` 等）只在提交后触发，事件宣布的内容已经可以查询。
 - 事件报告钩子转换后的最终有效值。
 - 事件载荷可 JSON 序列化且不含秘密，服务器可原样代理给客户端。模型、工具、资源和流选项等活动对象只通过名称/ID 引用，不嵌入载荷。
-- 每个操作事件都带 `runId`；步骤范围事件还带 `stepId`；恢复工作带 `recovery: true`。
+- 每个事件都带 `ref: string`，无一例外；为简洁起见，后面的目录不会在每个结构中重复列出。每个操作事件还带 `runId`；步骤范围事件带 `stepId`；恢复工作带 `recovery: true`。
 
 ### 事件目录
 
-目录由现有 `AgentEvent`、`AgentHarnessOwnEvent` 和 coding-agent `AgentSessionEvent` 词汇整理而来。改变行为的钩子（`before_agent_start`、`context`、`tool_call` 等）不再是事件，移到第 9 节。未特别说明的字段沿用现有含义。
+目录由现有 `AgentEvent`、`AgentHarnessOwnEvent` 和 coding-agent `AgentSessionEvent` 词汇整理而来。改变行为的钩子（`before_agent_start`、`context`、`tool_call` 等）不再是事件，移到第 10 节。未特别说明的字段沿用现有含义。
 
 ```ts
 // Run lifecycle -----------------------------------------------------------
@@ -751,7 +852,7 @@ interface FaultEvent {
 }
 
 // was: coding-agent ExtensionError via onError. One channel for all
-// extension-code failures — hook handlers and event listeners (section 9).
+// extension-code failures — hook handlers and event listeners (section 10).
 type HandlerErrorEvent = {
   type: "handler_error";
   runId?: string;
@@ -874,8 +975,8 @@ interface WritePendingEvent {
 }
 
 interface QueueUpdateEvent {
-  type: "queue_update";         // unchanged
-  steer: AgentMessage[];
+  type: "queue_update";         // per ref — like every event it carries ref;
+  steer: AgentMessage[];        // these are that ref's queues
   followUp: AgentMessage[];
   nextRun: AgentMessage[];
 }
@@ -987,7 +1088,7 @@ compaction_end                                  navigation_end       leaf moves 
 | `save_point` | 删除，属于内部细节；延迟写入应用通过 `entry_added`/`message_end` 可见 |
 | `message_start` / `message_update` / `message_end` | 名称和载荷不变；`message_end` 增加 `entryId` |
 | `tool_execution_start` / `_update` / `_end` | `tool_start` / `tool_update` / `tool_end` |
-| `after_provider_response` | 不再作为事件；改为 `after_response` 钩子（第 9 节）和可观测性 |
+| `after_provider_response` | 不再作为事件；改为 `after_response` 钩子（第 10 节）和可观测性 |
 | `retry_scheduled`、`retry_attempt_start`、`retry_finished`（以及 coding-agent 的 `auto_retry_*`、`summarization_retry_*`） | 统一为 `retry_scheduled` / `retry_start` / `retry_end`，通过 `purpose` 区分 |
 | `queue_update` | `queue_update`（字段 `nextTurn` 政名为 `nextRun`） |
 | `model_update`、`thinking_level_update`、`tools_update`、`resources_update` | `config_update`（包含全部配置属性的判别联合） |
@@ -998,9 +1099,9 @@ compaction_end                                  navigation_end       leaf moves 
 | coding-agent `session_info_changed`、`thinking_level_changed` | `entry_added` / `config_update` |
 | coding-agent 通过 `onError` 报告的 `ExtensionError` | `handler_error` |
 | — | `run_resume`、`fault`（新增） |
-| `before_agent_start`、`context`、`before_provider_request`、`before_provider_payload`、`tool_call`、`tool_result`、`session_before_compact`、`session_before_tree` | 不再是事件，改为钩子（第 9 节） |
+| `before_agent_start`、`context`、`before_provider_request`、`before_provider_payload`、`tool_call`、`tool_result`、`session_before_compact`、`session_before_tree` | 不再是事件，改为钩子（第 10 节） |
 
-## 9. 钩子
+## 10. 钩子
 
 钩子是会等待完成的控制点，可以转换或阻止 Harness 接下来的行为。注册方式与事件一致：
 
@@ -1012,6 +1113,7 @@ const off = harness.hooks.on("before_tool", async (event) => {
 
 所有钩子采用统一语义：
 
+- 钩子在 Harness 级注册；每个钩子事件都带 `ref`，下文结构为简洁起见省略该字段，处理器可据此限定作用域。是否还需要提供 ref 级注册接口，留作第 17 节的开放问题。
 - 处理器按注册顺序串行执行；每个转换处理器看到前一个处理器的输出，与当前 `emitHook` 流水线的归并规则一致。
 - 钩子处理器抛错不会让运行失败。沿用旧 coding-agent 扩展运行器行为：逐处理器捕获并报告异常，将该处理器视为无返回值，然后继续执行后续处理器。例外是 `before_tool`，它会以关闭方式失败，见下文。已经提交的变更绝不回滚。
 - 进入持久状态的钩子结果必须先持久化再继续执行：`before_run` 输出写入操作开始 Harness 条目；`before_tool` 的有效参数写入 `tool_started` Harness 条目。
@@ -1185,7 +1287,7 @@ interface BeforeNavigationHook {
 - 默认适用于全部钩子：跳过抛错处理器，发出 `handler_error`，随后用上一个有效值继续运行剩余处理器。
 - `before_tool` 采用关闭式失败：处理器抛错会阻止工具，提交错误工具结果后继续运行。不能因策略处理器损坏而放行它本来可能阻止的工具。
 
-报告方式：第 8 节的 `handler_error` 加遥测，钩子处理器和事件监听器共用一条通道。为防递归，监听器处理 `handler_error` 时再抛错只记遥测。
+报告方式：第 9 节的 `handler_error` 加遥测，钩子处理器和事件监听器共用一条通道。为防递归，监听器处理 `handler_error` 时再抛错只记遥测。
 
 ### 重试和恢复时的重放规则
 
@@ -1221,7 +1323,7 @@ interface BeforeNavigationHook {
 | 会排队工作的 `agent_end` / `settled` 处理器 | `before_run_end` |
 | — | `before_resume`（新增） |
 
-## 10. 执行轨迹
+## 11. 执行轨迹
 
 以下展示钩子、事件和持久追加如何交错。图例：
 
@@ -1232,6 +1334,8 @@ CS  durable append: session entry (tree)
 CH  durable append: harness entry (orchestration, schemas: section 5)
 X   process dies
 ```
+
+除最后一项外，下面的轨迹都描述单 ref 会话；记录和事件中的 `ref: "main"` 均省略。
 
 ### 简单运行：一次工具调用
 
@@ -1388,42 +1492,73 @@ CH operation_finished → E navigation_end   old/new leaf, summary
 
 在叶条目前崩溃：旧分支仍活动，恢复会完成导航。在叶条目后崩溃：目标已活动，恢复只追加缺失的摘要或结束记录。任何前缀都是有效树。
 
-## 11. 恢复
+### 请求进行中延迟写入可投影内容（上下文只在末尾追加）
+
+```text
+CH generation_started                      request in flight; context tip is user U1
+   handler calls session.appendMessage(M)  a custom message that projects into context
+CH write_deferred → E write_pending        durable acceptance; M is not in the tree yet
+CS message assistant A1 → E message_end    provider cached prefix [.., U1, A1]
+E  step_end
+   checkpoint applies deferred writes
+CS message M → E message_start, message_end   tail append, after A1
+E  step_start                              next context [.., U1, A1, M, ...] — prefix intact
+```
+
+如果立即追加 M，序列会变成 `[.., U1, M, A1]`：虽然提供商可以接受，但从 M 开始的 KV 缓存会在不易察觉的情况下失效，而且转录会错误地表现为 A1 已经看过 M。检查点同时避免了这两个问题，符合第 5 节“上下文只在末尾追加”的要求。没有投影器的自定义**条目**不受该问题影响，因为它不会投影出任何内容，也就无法改变提供商视图；但为保持规则统一，它仍然会延迟写入。
+
+### 两个 ref 交错写入日志
+
+```text
+   main: prompt("fix the bug")     slack:t1: prompt("summarize this thread")
+CH operation_started   ref=main
+CH operation_started   ref=slack:t1
+CH generation_started  ref=main       attempt 1 for main's cycle
+CH generation_started  ref=slack:t1   attempt 1 for t1's cycle — no interference
+CS message assistant                  chained on main's branch (no ref field —
+CS message assistant                  chained on t1's branch    membership by parentId)
+CH operation_finished  ref=slack:t1 → E run_end (ref slack:t1)
+CH operation_finished  ref=main     → E run_end (ref main)
+```
+
+不同 ref 的记录可以在日志中自由交错。每次归并都先按 ref 过滤；在单个 ref 内，第 5 节的单写者位置规则仍保持不变。两个运行除了写者和各自锚点之前共享的树前缀外，不共享任何状态。
+
+## 12. 恢复
 
 ### 还原
 
-`AgentHarness.create()` 把日志归并为 Harness 状态，不执行任何提供商或工具副作用，也不追加内容。
+`AgentHarness.create()` 把日志归并为 Harness 状态，不执行任何提供商或工具副作用，也不追加内容。归并会为每个 ref 分别执行一次，各 ref 独立恢复；下面的流程以单个 ref 为单位，所有读取都按 ref 过滤：
 
 ```mermaid
 flowchart TD
-    O[open session] --> A{unmatched<br/>operation_started?}
-    A -->|no| I[Idle]
-    I --> NR[collect pending next-run items]
-    A -->|yes| T[read tail: seq > opStart]
+    O[open session, enumerate refs] --> A{ref has unmatched<br/>operation_started?}
+    A -->|no| I[ref Idle]
+    I --> NR[collect ref's pending next-run items]
+    A -->|yes| T[read ref's tail: seq > opStart]
     T --> V{tail valid?}
     V -->|no| X[corruption error]
     V -->|yes| M[resolve model/tool identities]
-    M --> S[Suspended]
+    M --> S[ref Suspended]
 ```
 
 恢复永远不读取完整日志。第 5 节不变量分两处保证：存储在追加时通过 ID 唯一、seq 单调等约束阻止非法记录进入；恢复时只校验实际读取的范围。JSONL 打开时本就读取并顺带校验完整文件；SQLite 无需这样做。
 
 具体步骤：
 
-1. **单操作检查。** `count(operation_started) − count(operation_finished) ≤ 1`，通过两次索引聚合完成。未匹配操作超过一个即报损坏，不自动修复。
-2. **定位活动操作。** 通过索引查找最近一条未匹配 `operation_finished` 的 `operation_started`。
-3. **空闲路径。** 没有活动操作则状态为空闲。待处理 next-run 项，是最近一次运行类型 `operation_started` 之后、目标 ID 尚无条目的 `queue_enqueued(nextRun)`。`suspended = null`，结束。
-4. **挂起路径。** 读取操作开始后的尾部并归并：
+1. **单操作检查。** 对每个 ref，`count(operation_started) − count(operation_finished) ≤ 1`，通过按 ref 分组的索引聚合完成。同一 ref 上未匹配操作超过一个即报损坏，不自动修复。
+2. **定位活动操作。** 通过索引查找该 ref 最近一条未匹配 `operation_finished` 的 `operation_started`。
+3. **空闲路径。** 没有活动操作则该 ref 为空闲。待处理 next-run 项，是该 ref 最近一次运行类型 `operation_started` 之后、目标 ID 尚无条目的 `queue_enqueued(nextRun)`，通过点查询确认。随后结束。
+4. **挂起路径。** 读取该 ref 在操作开始后的尾部（`seq > opStart.seq`，按 ref 过滤的范围扫描）并归并：
    - 取消：是否存在 `operation_cancelled`
-   - 尝试：最新会话条目之后的尾部尝试次数，即当前请求周期
+   - 尝试：该 ref 链中最新会话条目之后的尾部尝试次数（通过 `parentId` 判断归属），即当前请求周期
    - 工具：`tool_started` 条目，以及各自的 `resultEntryId` 是否存在
    - 队列：目标 ID 尚无条目的 `queue_enqueued`；取消后 steer/follow-up 失效
    - 延迟写入：按接受顺序收集目标 ID 尚无条目的 `write_deferred`
    - 初始消息：操作开始中预分配的哪些 ID 已存在
 
    在尾部范围内校验尝试编号连续、工具标识唯一、被引用助手条目存在、预分配目标一致；违反即报损坏。
-5. **解析标识。** 用当前配置解析操作开始和尾部中持久化的模型引用与工具名称，得到 `suspended.missing`。
-6. 返回 `{ harness, suspended }`，此时尚未执行任何工作。
+5. **解析标识。** 用当前配置解析操作开始和尾部中持久化的模型引用与工具名称，结果写入对应挂起项的 `missing`。
+6. 返回 `{ harness, suspended }`；每个存在挂起操作的 ref 对应一个 `SuspendedOperation`。此时尚未执行任何工作。
 
 旧会话没有 Harness 条目，因此恢复为空闲，即使转录末尾看起来还能继续。
 
@@ -1431,10 +1566,17 @@ flowchart TD
 
 活动和恢复场景共用一份内存工作状态。不变量是：**`state` 始终等于日志归并结果。** 正常执行期间 Harness 不查询日志；每次被接受的追加都在执行追加的同一串行区段内更新 `state`。恢复只需从日志重新计算同一记录。
 
-各类追加的更新规则：`generation_started` 增加 `requestAttempts`；任意会话条目把 `requestAttempts` 重置为 0；助手消息设置 `toolBatch`，没有调用时清除；工具结果标记对应调用已解决；`queue_enqueued` 推入相应待处理列表；队列目标或延迟写入目标落地后移除待处理项；`write_deferred` 推入 `pendingWrites`；`operation_cancelled` 设置 `cancelled`；`operation_started`/`operation_finished` 设置或清除 `operation`。
+各类追加的更新规则会应用到执行追加的 ref（实时运行时直接知道；恢复时通过链条归属判断）：`generation_started` 增加 `requestAttempts`；任意会话条目把该 ref 的 `requestAttempts` 重置为 0；助手消息设置 `toolBatch`，没有调用时清除；工具结果标记对应调用已解决；`queue_enqueued` 推入相应待处理列表；队列目标或延迟写入目标落地后移除待处理项；`write_deferred` 推入 `pendingWrites`；`operation_cancelled` 设置 `cancelled`；`operation_started`/`operation_finished` 设置或清除该 ref 的 `operation`。
 
 ```ts
 interface HarnessState {
+  /** One slot per ref; the structure below is per ref. */
+  refs: Map<string, RefState>;
+}
+
+interface RefState {
+  leafId: string | null;
+
   operation: null | {
     id: string;
     kind: "run" | "compaction" | "navigation";
@@ -1473,17 +1615,17 @@ interface HarnessState {
     targets: { result?: boolean; leaf?: boolean; summary?: boolean; label?: boolean };
   };
 
-  /** queue_enqueued(nextRun) after the last run-kind operation start, targets absent. */
+  /** This ref's queue_enqueued(nextRun) after its last run-kind operation start, targets absent. */
   pendingNextRun: ProvisionedMessage[];
 }
 ```
 
 ### 恢复分派
 
-下方代码即规范。`state` 为上述 `HarnessState`，`op` 为其中的操作。两个错误类用于控制流程：`RunFailed` 表示有序的持久失败，会转换为 `operation_finished(failed)`；`AppendFailed` 表示存储失效，会转入故障状态，无法写结束条目。两者都不会逃逸到 API 调用方。
+下方代码即规范。它在单个 ref 的上下文中运行：`resume()` 是 `AgentRef` 方法，`state` 是该 ref 的 `RefState`，`op` 是其中的操作；不同 ref 的流程可以并行执行，只在日志追加路径上串行化。两个错误类用于控制流程：`RunFailed` 表示有序的持久失败，会转换为 `operation_finished(failed)`；`AppendFailed` 表示存储失效，会转入故障状态，无法写结束条目。两者都不会逃逸到 API 调用方。
 
 ```ts
-async function resume(): Promise<ResumeResult> {
+async function resume(): Promise<ResumeResult> {   // per ref
   if (suspended.missing.tools.length || suspended.missing.models.length) {
     return { ok: false, outcome: "rejected", error: { code: "missing_identities", message: ... } };
   }
@@ -1518,7 +1660,7 @@ async function appendIfMissing(target: ProvisionedEntry): Promise<void> {
 
 恢复后的结构操作会重新发开始事件并带 `recovery: true`，使中途接入的界面始终看到配对的开始/结束事件。
 
-恢复产生的每次追加都是普通追加，并按第 8 节规则发出普通事件：消息发消息事件，其他条目发 `entry_added`，结束发 `run_end`/`compaction_end`/`navigation_end`；每个事件都带 `recovery: true`。
+恢复产生的每次追加都是普通追加，并按第 9 节规则发出普通事件：消息发消息事件，其他条目发 `entry_added`，结束发 `run_end`/`compaction_end`/`navigation_end`；每个事件都带 `recovery: true`。
 
 ### 运行过程
 
@@ -1813,10 +1955,10 @@ async function navigationProcedure(): Promise<NavigationRunResult> {
 
 - **幂等。** 恢复中崩溃会留下更长的有效前缀，下次继续即可。恢复追加的每个条目都是正常执行本来会写的条目，不存在恢复专用类型；目标已存在时跳过。
 - **副作用安全。** 恢复绝不重复执行结果不确定的副作用：不安全工具获得合成结果；丢失的提供商响应按持久尝试次数发起新尝试，可能重复计费，但次数仍限制总开销。
-- **忠实反映钩子。** 只有工作本身重做时才重跑钩子。被中断处理器不重放；已经接受的持久输出已在日志中。
+- **忠实反映钩子。** 只有工作本身重做时才重跑钩子，详见第 10 节重放表。被中断处理器不重放；已经接受的持久输出已在日志中。
 - **可观察。** 普通事件带 `recovery: true`；每次 `resume()` 发一次 `run_resume`；恢复后的第一份快照显示挂起操作。
 
-## 12. 分叉
+## 13. 分叉
 
 只提供一种复制原语，由范围选项决定复制多少内容：
 
@@ -1830,7 +1972,7 @@ interface SessionCreateOptions {
 
 type SessionForkOptions =
   /** Existing behavior: the selected branch only — root to the fork point.
-      Sibling branches are not copied. Default: the active branch. */
+      Sibling branches are not copied. Default: the source main's branch. */
   | { scope?: "branch"; entryId?: string; position?: "before" | "at" }
   /** New: the entire tree — all session entries, every branch, leaf preserved. */
   | { scope: "tree" };
@@ -1844,18 +1986,20 @@ interface SessionRepo {
 
 两种范围共同遵循：
 
-- **只复制会话条目，不复制任何 Harness 条目。** 编排历史描述源会话的执行。分叉从空闲状态开始：无操作、无队列、无待写项，`suspended: null`。
-- **源会话不受影响。** 源会话有活动运行时只读取已提交前缀；运行继续留在源会话，绝不继承。两种范围都可以安全分叉运行中会话：分支范围的分叉点经校验必须是用户消息；树范围复制的末端即使位于工具批次中途，也仍可继续提示，因为 pi-ai 的 `transformMessages` 会在构建请求时为孤立工具调用插入空的合成结果，无需接受检查或改写历史。
+- **只复制会话条目，不复制任何 Harness 条目。** 编排历史描述源会话的执行。分叉从空闲状态开始：无操作、无队列、无待写项，`suspended: []`。
+- **Ref：** `scope: "branch"` 表示新会话只有 `main`，且指向分叉点；`scope: "tree"` 的行为仍为 **TBD（待定）**。当前提议是原样复制全部 ref，其他选项包括只复制 `main`，并把它放到源会话 `main` 的位置。标签和会话名称是第 5 节所述的全局记录：`scope: "tree"` 时一并复制；`scope: "branch"` 时，只有目标条目被复制的标签才复制，而名称始终复制。
+- **源会话不受影响。** 源会话有活动运行时只读取已提交前缀；运行继续留在源会话，绝不继承。两种范围都可以安全分叉运行中会话：分叉点可以是**任意消息条目**，不再像旧校验那样只允许用户消息，因为平台线程可能以任意消息为根。复制末端即使位于工具批次中途，也仍可继续提示，因为 pi-ai 的 `transformMessages` 会在构建请求时为孤立工具调用插入空的合成结果，无需接受检查或改写历史。
 - **通过元数据关联**：JSONL 使用 `parentSessionPath`，SQLite 使用等价字段；`fork()` 自动设置，`create({ parentSessionId })` 显式设置。这是导出包、子智能体父子跟踪等会话组操作的基础。子智能体工具以此创建子会话，并在工具结果中返回子会话 ID。持久化无需额外结构：工具可以根据调用信息确定性推导子 ID，例如 `f(parentSessionId, toolCallId)`；因此 `replay: "safe"` 重执行时会得到同一 ID 并重新关联，而不是创建双胞胎。子会话创建时记录 `parentSessionId`，即使崩溃吞掉工具结果，也仍能从父会话发现子会话。
-- 持久配置通过常规分支点查询从复制树中推导；叶节点为分叉点（`scope: "branch"`）或源会话叶节点（`scope: "tree"`）。
+- 持久配置通过常规分支点查询从复制树中推导；`main` 位于分叉点（`scope: "branch"`）或源会话的 `main` 叶节点（`scope: "tree"`）。
+- **平台线程优先使用 ref。** 若平台线程要与频道共享同一事实来源，它应成为同一会话中的 ref（第 6 节），而不是分叉。只有确实需要**独立会话**时才分叉，例如子智能体、导出或克隆。线程究竟应成为 ref、分叉，还是以平台历史作为提示时上下文创建新会话，属于应用策略；三种方式都受支持。
 
-## 13. 存储后端
+## 14. 存储后端
 
 后端为单个会话实现追加、读取和 finder 查询，不了解操作、队列或恢复；除了索引列之外，Harness 条目载荷对其完全不透明。
 
 所有后端遵循：
 
-- 会话条目和 Harness 条目共享一个由 `seq` 表示的全序追加顺序。
+- 会话条目和 Harness 条目共享一个由 `seq` 表示的全序追加顺序。Harness 条目和叶记录携带 `ref`，会话条目不携带；会话条目的归属由父链推导。
 - 追加 Promise 完成时即持久化，之后才发事件。
 - 每个会话内的条目 ID 唯一，并在追加时强制校验。
 - 读取返回不可变快照，调用方无法修改存储状态。
@@ -1865,7 +2009,7 @@ interface SessionRepo {
 
 一个文件：首行为元数据头，之后按追加顺序每行一个 JSON 对象。格式 v4 新增 Harness 条目，并严格按实际顺序交错写入。
 
-- 打开时把完整文件读入内存，finder、链遍历、日志读取和恢复校验等查询都针对内存状态执行；追加在实例内串行化，每次写一行。
+- 打开时把完整文件读入内存，finder、链遍历、日志读取和恢复校验等查询都针对内存状态执行；追加在实例内串行化，每次写一行。v4 中 Harness 条目和叶记录带 `ref`；标签和名称记录是全局记录，没有 `parentId`；读取 v3 文件时，缺失字段一律视为 `main`。
 - **尾部撕裂：** 如果只有最后一行格式错误，视为写入中途崩溃，打开时截断该行并继续。该追加从未得到确认，因此不算数据丢失；其他位置的格式错误都属于损坏，打开会拒绝。
 - **确认状态不确定**（进程死在写入和确认之间）：死亡调用方未观察到完成。重新打开后，该行要么可解析并视为已提交，要么是撕裂尾部并视为未提交，不再保留歧义。
 - **v3 文件**无需修改即可加载：Harness 条目为零并恢复为空闲；`custom_message` 读取时转换为自定义消息。版本位于头行，因此不能直接向 v3 文件追加 v4 条目。首次追加前，使用同一文件系统中的临时文件加 rename 原子重写一次 v4 头，其余条目字节不变；只读打开绝不重写。
@@ -1885,6 +2029,7 @@ CREATE TABLE harness_entries (
   seq        INTEGER NOT NULL,      -- shared sequence with session_entries
   id         TEXT NOT NULL,
   type       TEXT NOT NULL,         -- operation_started, generation_started, ...
+  ref        TEXT NOT NULL,         -- partition key for per-ref reduction
   run_id     TEXT NOT NULL,
   op_kind    TEXT,                  -- operation_started only: run | compaction | navigation
   timestamp  TEXT NOT NULL,
@@ -1892,14 +2037,16 @@ CREATE TABLE harness_entries (
   PRIMARY KEY (session_id, seq)
 );
 CREATE UNIQUE INDEX idx_harness_session_id ON harness_entries(session_id, id);
-CREATE INDEX idx_harness_type_seq ON harness_entries(session_id, type, seq);
-CREATE INDEX idx_harness_kind_seq ON harness_entries(session_id, type, op_kind, seq);
+CREATE INDEX idx_harness_ref_type_seq ON harness_entries(session_id, ref, type, seq);
+CREATE INDEX idx_harness_ref_kind_seq ON harness_entries(session_id, ref, type, op_kind, seq);
 ```
 
-- `seq` 由现有每会话序列分配，跨两张表统一编号，因此 `getLog()` 是两次按 `seq` 范围扫描后的归并。
-- 恢复查询都是索引查找加有界扫描：通过 `idx_harness_type_seq` 找最新操作开始/结束，通过 `idx_harness_kind_seq` 找最近运行类型开始，再通过主键读取尾部。
-- **`branch_entries`** 物化到根节点，不再在最新压缩处截断，并增加反规范化的 `entry_type`/`custom_type` 列和 `(session_id, branch_id, entry_type, entry_seq)` 索引。每个分支 finder 都是索引查找加正向或反向范围扫描；压缩成为查询时 `stopAtType`，而非物化边界。成本转移到较少发生的分支切换重建，完整路径比压缩后片段更长，后续可通过与旧分支做差优化。
-- **每次追加一个事务：** 分配 seq → 插入 → 更新投影（会话条目更新叶、`branch_entries`、物化统计/标签；Harness 条目不更新）→ 提交 → 发事件。内存缓存随事务一起回滚。
+- `seq` 由现有每会话序列分配，跨两张表统一编号，因此 `getLog()` 是两次按 `seq` 范围扫描后的归并。`session_entries` 保持不变，不新增 ref 列；尾部归并在内存中通过链条判断会话条目归属。
+- 恢复查询都是按 ref 执行的索引查找加有界扫描：通过 `idx_harness_ref_type_seq` 找该 ref 最新操作开始/结束，通过 `idx_harness_ref_kind_seq` 找该 ref 最近运行类型开始，再通过主键读取并按 ref 过滤尾部。
+- **每个 ref 的叶状态：** 原先单一活动叶投影改为 refs 表 `(session_id, ref, leaf_id)`，由叶记录更新。旧数据库迁移为一条 `main` 记录。
+- **`branch_entries`** 物化到根节点，不再在最新压缩处截断，并按 **ref** 建立键。每个 ref 的查询只遍历自身路径：该 ref 追加时增量扩展，只有该 ref 导航时才重建。同时增加反规范化的 `entry_type`/`custom_type` 列和 `(session_id, ref, entry_type, entry_seq)` 索引。每个分支 finder 都是索引查找加正向或反向范围扫描；压缩成为查询时 `stopAtType`，而非物化边界。共享前缀的 ref 会重复保存这些行，但这只是有界的缓存成本，不增加日志成本。较少发生的分支切换重建仍是昂贵路径，后续可通过与旧路径做差优化。
+- **每次追加一个事务：** 分配 seq → 插入 → 更新投影（会话条目更新该 ref 的叶、`branch_entries`、物化统计/标签；Harness 条目不更新）→ 提交 → 发事件。内存缓存随事务一起回滚。
+- 标签和会话名称继续保存在现有投影表中；它们的记录不再是树条目（第 5 节）。这不改变存储方式，只确保它们永远不会进入 `branch_entries`。
 - **写者声明：** 每个会话一行租约（拥有者 ID + 心跳）。会话已有活动声明时 `create()` 失败；崩溃拥有者留下的过期声明可接管。这就是第 1 节所说的 SQLite 并发 Harness 拒绝机制。
 - **分叉**只复制会话条目，按 `scope: "branch"` 复制选定分支或按 `scope: "tree"` 复制全部，绝不触碰 `harness_entries`。
 - 持久读取路径中解码失败的行绝不能悄悄跳过，必须报损坏。当前 `findEntries` 会丢弃这类行，在本设计下属于缺陷。
@@ -1909,7 +2056,7 @@ CREATE INDEX idx_harness_kind_seq ON harness_entries(session_id, type, op_kind, 
 
 任一后端追加失败都会使 Harness 进入故障状态：实例停止，进行中的调用以 `faulted` 完成，日志保留为有效前缀。SQLite 失败事务完整回滚；JSONL 的部分行成为下次打开时修复的撕裂尾部。
 
-## 14. 遥测
+## 15. 遥测
 
 这是事件（从外部观察）和钩子（控制）之外的第三条通道：用于日志和链路追踪的进程内诊断。它与厂商无关；Pi 发出稳定的结构化 Span 事件，外部订阅者转换为 OTel Span、Sentry Span、日志或指标。核心包不导入 OTel、Sentry 或仅限 Node 的 API。该部分源自 `packages/agent/docs/observability.md`，并用新词汇取代其中事件名称。
 
@@ -1980,7 +2127,7 @@ pi.session.append         entry type, seq — storage-level timing
 
 插桩点包括操作方法（`prompt`/`skill`/`promptFromTemplate`/`compact`/`navigateTree`/`resume`）、驱动循环的步骤/生成/工具边界、钩子分派、`Session` 追加，以及 `packages/ai` 的 `streamSimple()`/`completeSimple()`。提供商请求的结束载荷包含安全元数据：停止原因、状态码、重试次数、Token 数、费用和中止/超时标志。
 
-关联属性使用与公开事件相同的 ID（`runId`、`stepId`、`toolCallId`），因此 Trace、事件流和日志无需转换即可对齐。第 8、9 节定义的 `handler_error` 和 `fault` 也会镜像到这里。
+关联属性使用与公开事件相同的 ID（`ref`、`runId`、`stepId`、`toolCallId`），因此 Trace、事件流和日志无需转换即可对齐。并行 ref 会产生并行的 `pi.harness.run` Trace，并以 `ref` 区分。第 9、10 节定义的 `handler_error` 和 `fault` 也会镜像到这里。
 
 ### 安全与脱敏
 
@@ -2004,7 +2151,7 @@ pi.session.append         entry type, seq — storage-level timing
 
 ### 集成示例
 
-Harness：Span 包裹第 11 节过程，ALS 上下文传播自动形成嵌套，无需手动传 ID：
+Harness：Span 包裹第 12 节过程，ALS 上下文传播自动形成嵌套，无需手动传 ID：
 
 ```ts
 // prompt() and resume() both land here
@@ -2080,15 +2227,55 @@ subscribePiObservability((e) => {
 });
 ```
 
-## 15. 测试策略
+## 16. API 示例
+
+```ts
+// Interactive pi: single ref, nothing changes. AgentHarness implements
+// AgentRef for main; suspended has 0 or 1 entries, always "main".
+const { harness, suspended } = await AgentHarness.create({ session, models, model });
+for (const s of suspended) await harness.ref(s.ref)!.resume();   // or offer resume/abort in UI
+await harness.prompt("fix the bug");
+await harness.steer("focus on the tests");
+harness.setModel(opus);                     // main's branch-anchored config
+
+// Slack bot: channel = session + main, each thread = a ref keyed by thread_ts.
+const key = `slack:${threadTs}`;
+const t = harness.ref(key) ?? (await harness.createRef(key, pingedEntryId)).ref;
+await t.prompt("summarize this thread");    // parallel with main and other threads
+await t.steer("shorter");
+t.setModel(haiku);                          // this thread only
+await t.navigateTree(earlierId);            // moves this thread's leaf only
+await t.session.appendMessage(msg);         // appends to this thread's branch
+await t.nextRun("also check the links");    // consumed by this thread's next run
+
+// Thread renderer: scoped snapshot + only this thread's events.
+const { snapshot, start, unsubscribe } = await t.watch();
+render(snapshot.transcript);
+start((event) => update(event));
+
+// Dashboard / server: inventory + firehose, no transcripts.
+const sess = await harness.watchSession();
+for (const r of sess.snapshot.refs) {
+  if (r.run?.status === "suspended") await harness.ref(r.name)!.resume();
+}
+```
+
+## 17. 开放问题
+
+供 Armin 评审：
+
+1. **钩子/事件的作用域。** 注册行为是 Harness 全局的，每个载荷都带 `ref`，因此处理器可以自行限定作用域。对于 API 用户而言是否已经足够，还是还要提供 ref 级注册（`ref.hooks.on(...)`、`ref.events.on(...)`）并按作用域投递？例如，只对某个 Slack 线程生效的 `before_tool` 策略。全局注册加 `ref` 的表达能力更强，但会迫使每个有作用域的消费者重复编写过滤代码。
+2. **Ref 与复制。** Ref 以扁平的“每 ref 一条序列”保存，不设父子关系，因为单写者串行化保证同一 ref 内的日志顺序就是因果顺序，详见第 6 节。复制或脑裂对账若要合并同一 ref 的两个分歧副本，就需要父指针或等价机制来显式表达因果关系。这是否就是“把 Harness 条目设计成树”提案的实质？我们是否接受暂时不为它设计？该提案的其他目标，包括分区安全归并和单表存储，都已由 `ref` 字段覆盖。
+
+## 18. 测试策略
 
 待办：文档完成端到端评审后补充。
 
-## 16. 实现顺序
+## 19. 实现顺序
 
 待办：文档完成端到端评审后补充。
 
-## 17. 必读材料
+## 20. 必读材料
 
 供全新实现会话使用。请按以下顺序完整阅读。本文档是权威设计，与旧文档冲突时以本文为准。
 
@@ -2109,6 +2296,7 @@ subscribePiObservability((e) => {
 10. `packages/agent/src/harness/session/jsonl-storage.ts`：JSONL v3 格式与重载。
 11. `packages/agent/src/harness/session/memory-storage.ts`：内存等价实现。
 12. `packages/agent/src/harness/messages.ts`：defaultConvertToLlm 和消息辅助函数。
+12a. `packages/ai/src/utils/transform-messages.ts`：孤立工具调用修复机制，也是第 5、13 节所述相邻性保障的最后一道防线。
 13. `packages/agent/src/harness/compaction/compaction.ts`：准备、拆分轮次生成和重试。
 14. `packages/coding-agent/src/core/agent-session.ts`：精神上需保留的旧行为，包括队列、Bash、扩展、重试和压缩流程。
 15. `packages/coding-agent/src/core/extensions/runner.ts`：旧扩展语义，包括错误隔离和 before_agent_start 归并。

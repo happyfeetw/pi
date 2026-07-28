@@ -38,6 +38,7 @@ pi
 
 ## 从这里开始
 
+- [Pi 从入门到二次开发](../../../tutorial/pi-tutorial.zh-CN.md)——基于当前源码的系统教程，包含启动流程、架构、时序、会话 ER、扩展、SDK、RPC 与安全边界。
 - [快速入门](quickstart.zh-CN.md)——安装、认证并启动第一次会话。
 - [使用 Pi](usage.zh-CN.md)——交互模式、斜杠命令、上下文文件和 CLI 参考。
 - [提供商](providers.zh-CN.md)——内置提供商的订阅和 API 密钥配置。

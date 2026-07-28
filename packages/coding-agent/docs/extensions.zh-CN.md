@@ -982,9 +982,11 @@ ctx.sessionManager.buildContextEntries()    // Active branch entries with compac
 ctx.sessionManager.getLeafId()              // Current leaf entry ID
 ```
 
-### ctx.modelRegistry / ctx.model / ctx.thinkingLevel
+### ctx.modelRegistry / ctx.model / ctx.thinkingLevel / ctx.scopedModels
 
 访问模型、提供商和解析后的认证。`ctx.modelRegistry.getProvider(id)` 返回最终 pi-ai 提供商；`getProviderAuth(id)` 无需已加载模型即可解析当前 API 密钥、请求头、base URL 和提供商范围环境。`ctx.model` 是活动模型，`ctx.thinkingLevel` 是当前有效思考级别。
+
+`ctx.scopedModels` 是当前会话范围内的只读模型列表，与 `/scoped-models` 命令显示的集合相同。会话启动时，Pi 会根据 `--models` CLI 参数和 `enabledModels` 设置解析该列表：在可用模型目录中，使用 minimatch 匹配 `provider/modelId` 或不带提供商的 `modelId`。若未配置模型范围，该列表为空，表示所有可用模型均可使用。每一项形如 `{ model, thinkingLevel? }`；只有匹配模式显式指定了思考等级（例如 `anthropic/*:high`）时，`thinkingLevel` 才有值。需要构建与内置选择器一致的模型选择界面时，应使用该列表，而不是通过 `ctx.modelRegistry.getAvailable()` 枚举完整模型目录。
 
 ### ctx.signal
 
