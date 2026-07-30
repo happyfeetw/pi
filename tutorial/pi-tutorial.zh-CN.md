@@ -1,17 +1,18 @@
 # Pi 从入门到二次开发：基于当前源码的完整教程
 
-<!-- tutorial-version: 1.0.0 -->
+<!-- tutorial-version: 1.0.1 -->
 
 > 本教程面向希望使用、扩展或嵌入 Pi 的中文开发者。内容以当前仓库源码为准，配合仓库中的中英文文档进行解释，而不是只复述产品介绍。
 >
-> 教程版本：`v1.0.0`
+> 教程版本：`v1.0.1`
 >
-> 源码审校基线：`@earendil-works/pi-coding-agent` 0.82.1，上游提交 `027a5847901b`，2026-07-29。
+> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0，上游提交 `bb226f9c1f38`，2026-07-30。
 
 ## 修订记录
 
 | 版本 | 日期 | 源码基线 | 修订说明 | 对应课件 |
 |---|---|---|---|---|
+| `v1.0.1` | 2026-07-30 | `bb226f9c1f38` | 区分规范化与原始停止原因，补充资源来源契约、嵌套 worktree 上下文去重边界和 TypeBox 1.3 迁移提示，并明确 Harness v2 仍是待实现设计稿。 | [pi-course-v1.0.1.zh-CN.pptx](pi-course-v1.0.1.zh-CN.pptx) |
 | `v1.0.0` | 2026-07-29 | `027a5847901b` | 首次发布。覆盖安装与认证、运行模式、启动流程、架构、请求时序、会话树与 ER 设计、扩展、SDK、RPC、请求级网络注入和安全边界。 | [pi-course-v1.0.0.zh-CN.pptx](pi-course-v1.0.0.zh-CN.pptx) |
 
 版本号只在教程内容确实需要修订时递增：整体架构或核心认知模型变化使用主版本，新增重要机制或核心能力使用次版本，事实纠正和不改变课程结构的说明完善使用修订号。普通缺陷修复、内部重构和教程不讲授的实现细节不触发版本变更。后续修订始终维护本文件，并为新版本新增同版本号的 PPT；旧版 PPT 保留，不覆盖。
@@ -23,6 +24,7 @@ Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 - 当前 `pi` CLI 的默认路径使用 `packages/coding-agent/src/core/session-manager.ts`，把会话保存为追加式 JSONL 文件。
 - `packages/agent/src/harness/` 提供更通用的 Harness（智能体运行框架）和存储接口；`packages/storage/sqlite-node/` 是它的 SQLite 实现之一。
 - SQLite 包已经有真实代码和表结构，但当前 `pi` CLI 并没有默认改用它。因此，本教程讲 CLI 会话时以 JSONL 为准；讲 ER（实体关系）设计时，再单独说明 Harness/SQLite 的关系模型。
+- `packages/agent/docs/harness-v2.md` 描述的是下一版 Durable AgentHarness 的目标设计，包括 lane（执行通道）、持久操作日志、恢复执行和延迟请求等概念；在本教程的源码基线中，其测试策略与实现顺序仍是 TODO，现行 Harness/SQLite 代码也尚未实现这些 v2 契约。
 
 这一区分很重要。把 Harness 设计稿或 SQLite 表结构直接描述成当前 CLI 的默认持久化机制，会与实际代码不符。
 
@@ -453,6 +455,15 @@ flowchart TD
 
 并行工具调用只保证最终加入上下文的 `ToolResultMessage` 按原始调用顺序排列；`tool_execution_end` 等运行期事件仍可能按实际完成顺序到达。
 
+### 7.3 规范化停止原因与原始原因
+
+`AssistantMessage` 同时区分两类停止信息：
+
+- `stopReason` 是 Pi 归一化后的值，例如 `stop`、`length`、`toolUse`、`error` 和 `aborted`。Agent 循环应依据它决定是否继续、报错或中止。
+- 可选的 `rawStopReason` 保存提供商返回的原始终止原因或响应状态，用于诊断 Google、Vertex、Anthropic、Bedrock、Mistral 和 OpenAI 等提供商的差异。
+
+业务控制不要直接依赖 `rawStopReason`，因为它不是跨提供商稳定契约。Pi 遇到无法映射为成功状态的原始终止原因时会归一化为 `error`，而不是误判为正常 `stop`。CLI 会话保存完整消息对象，因此 `rawStopReason` 也会随消息写入 JSONL，便于恢复后排查提供商问题。
+
 ## 8. 资源、上下文与项目信任
 
 ### 8.1 资源类型
@@ -467,6 +478,8 @@ Pi 的 `DefaultResourceLoader` 统一加载：
 - `SYSTEM.md` 与 `APPEND_SYSTEM.md`；
 - Pi 包中声明的同类资源。
 
+文件型 `SYSTEM.md` 和 `APPEND_SYSTEM.md` 的来源路径会显示在交互启动页的 `Context` 列表中。直接由宿主传入的字面量系统提示词没有文件来源，不会被伪装成路径。
+
 ### 8.2 上下文文件
 
 Pi 会加载：
@@ -476,6 +489,8 @@ Pi 会加载：
 3. 当前项目的说明。
 
 同一目录中，候选文件按 `AGENTS.md`、`AGENTS.MD`、`CLAUDE.md`、`CLAUDE.MD` 的顺序选择第一个。
+
+有一个精确的 worktree（工作树）去重例外：当 linked worktree 位于主仓库目录内部，并且 worktree 根已经有同名上下文文件时，Pi 会跳过主工作树根的重复副本。worktree 没有对应文件、文件名不同、主仓库以上的祖先目录，或相邻 worktree 等情况仍按原规则加载。
 
 一个实用的项目文件：
 
@@ -626,6 +641,7 @@ erDiagram
         string model
         json usage
         string stopReason
+        string rawStopReason
     }
 
     MODEL_CHANGE {
@@ -933,6 +949,8 @@ export default function helloTool(pi: ExtensionAPI) {
 
 参数会先按 TypeBox schema 校验，再进入 `tool_call` 扩展钩子。高级扩展如果在钩子中修改参数，需要自行保证修改后的数据仍然有效，因为当前实现不会在修改后再做一次 schema 校验。
 
+Pi 0.83.0 将内置 TypeBox 升级到 1.3.7。上面的 `Type.Object`、`Type.String` 仍然有效，但 `Type.Base`、`Type.Awaited`、`Type.Promise`、`Type.AsyncIterator`、`Type.Iterator`、`Type.Options` 和 `Value.Mutate` 等已弃用 API 已移除；依赖这些 API 的扩展需要迁移到受支持的接口。
+
 ### 12.5 扩展生命周期
 
 下图适用于 CLI 主流程，或 SDK 宿主已经调用 `bindExtensions()` 并主动管理扩展生命周期的场景。裸 `createAgentSession()` 不会自动触发 `session_start` 和 `resources_discover`；仅调用 `session.dispose()` 也不会发送 `session_shutdown`。
@@ -1064,6 +1082,17 @@ for await (const event of stream) {
 2. 注入只影响当前请求，不会修改 `globalThis.fetch`，也不影响 WebSocket 传输。
 3. 支持自定义 HTTP 传输的文本提供商和 OpenRouter 图像请求会使用它；具体适配器仍可拒绝该能力。
 4. 当前 Google Generative AI 和 Google Vertex 适配器会拒绝非全局的 `fetch`，不能假定所有提供商行为相同。
+
+### 13.5 自定义 `ResourceLoader` 的来源契约
+
+从 Pi 0.83.0 起，导出的 `ResourceLoader` 接口要求自定义实现同时提供：
+
+```typescript
+getSystemPromptSource(): { path: string } | undefined;
+getAppendSystemPromptSources(): Array<{ path: string }>;
+```
+
+这两个方法报告文件型系统提示词的来源，供启动页展示和宿主追踪；它们不返回提示词内容。系统提示词直接来自字面量时，分别返回 `undefined` 和空数组。已有自定义 `ResourceLoader` 若缺少这两个方法，会在升级后出现 TypeScript 类型错误。
 
 ## 14. 用 RPC 跨进程集成
 
@@ -1307,7 +1336,8 @@ pi --no-extensions
 7. SDK 适合同进程 Node.js 集成，RPC 适合跨进程和跨语言集成。
 8. `prompt` 的 RPC 成功响应不是任务完成信号，`agent_settled` 才是。
 9. 项目信任不是沙箱。
-10. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
+10. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
+11. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
 
 ## 21. 中英文文档与当前源码的已知漂移
 
@@ -1321,6 +1351,7 @@ pi --no-extensions
 | RPC 名称 | 个别 SDK 文档称其为 JSON-RPC | 实际是自定义 JSONL 协议，不是 JSON-RPC 2.0 |
 | RPC 完成信号 | 个别示例在 `agent_end` 后结束 | 需要等待 `agent_settled` 才包含重试、压缩和后续消息 |
 | 扩展发现 | 文档主要写 `.ts` 与 `index.ts` | 实现也支持 `.js` 与 `index.js` |
+| Harness v2 | `harness-v2.md` 描述 lane、恢复和持久操作日志 | 当前仍是目标设计，不能当作现行 CLI 或 Harness 能力 |
 
 这也是本教程分别引用源码和中英文文档、并明确“当前 CLI”与“通用 Harness”边界的原因。
 
@@ -1343,6 +1374,7 @@ pi --no-extensions
 - Agent 循环：`../packages/agent/src/agent-loop.ts`
 - Harness：`../packages/agent/src/harness/agent-harness.ts`
 - Harness JSONL 存储：`../packages/agent/src/harness/session/jsonl-storage.ts`
+- 消息与停止原因类型：`../packages/ai/src/types.ts`
 - SQLite 初始迁移：`../packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql`
 
 ### 延伸阅读
@@ -1360,3 +1392,4 @@ pi --no-extensions
 - [RPC 模式](../packages/coding-agent/docs/rpc.zh-CN.md)
 - [安全](../packages/coding-agent/docs/security.zh-CN.md)
 - [容器化](../packages/coding-agent/docs/containerization.zh-CN.md)
+- [Harness v2 设计稿](../packages/agent/docs/harness-v2.zh-CN.md)
