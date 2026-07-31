@@ -78,6 +78,17 @@
 | `tui.select.confirm` | `enter` | 确认选择 |
 | `tui.select.cancel` | `escape`、`ctrl+c` | 取消选择 |
 
+### TUI 备用屏幕视口
+
+这些操作仅在使用 `--alt` 启动交互模式时生效。触控板双指滚动和鼠标滚轮也可以滚动视口。单击 OSC 8 超链接会通过默认处理程序打开链接；按住鼠标主键拖动可选择当前可见文本，并将其复制到剪贴板。
+
+| 快捷键 ID | 默认按键 | 说明 |
+|--------|---------|-------------|
+| `tui.altScreen.pageUp` | `shift+pageUp` | 向上滚动一页 |
+| `tui.altScreen.pageDown` | `shift+pageDown` | 向下滚动一页 |
+| `tui.altScreen.top` | `ctrl+home` | 滚动到文档开头 |
+| `tui.altScreen.bottom` | `ctrl+end` | 滚动到文档末尾并跟随新输出 |
+
 ### 应用
 
 | 快捷键 ID | 默认按键 | 说明 |

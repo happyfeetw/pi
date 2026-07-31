@@ -238,11 +238,14 @@ pi --no-extensions -e ./my-extension.ts
 |--------|-------------|
 | `--system-prompt <text>` | 替换默认提示词；上下文文件和技能仍会追加 |
 | `--append-system-prompt <text>` | 追加到系统提示词 |
+| `--alt` | 在交互模式中使用备用屏幕 TUI，由应用自行管理滚动 |
 | `--verbose` | 强制显示详细启动信息 |
 | `-a`、`--approve` | 本次运行信任项目本地文件 |
 | `-na`、`--no-approve` | 本次运行忽略项目本地文件 |
 | `-h`、`--help` | 显示帮助 |
 | `-v`、`--version` | 显示版本 |
+
+启用 `--alt` 时，支持 Kitty 图形协议的终端（包括 Kitty 和 Ghostty）仍可显示内联图片。在 iTerm2 中，图片会显示为文本占位符，因为其内联图片协议无法在应用自行管理滚动时删除或裁剪已放置的图片。未启用 `--alt` 时，iTerm2 仍会正常显示内联图片。
 
 ### 文件参数
 
