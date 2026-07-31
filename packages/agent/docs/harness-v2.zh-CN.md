@@ -924,7 +924,7 @@ const off = harness.hooks.on("before_tool", async (event) => {
 
 全部钩子采用统一语义：
 
-- 钩子在 Harness 级注册，每个钩子事件都携带 `lane`（下文省略）。处理器可据此限定作用域。是否需要按 lane 注册，留作第 18 节的开放问题。
+- 钩子在 Harness 级注册，每个钩子事件都携带 `lane`（下文省略）。处理器可据此限定作用域。是否需要按 lane 注册，留作第 19 节的开放问题。
 - 处理器按注册顺序串行运行。每个转换处理器都看到前一个处理器的输出。
 - 处理器抛错不会使运行失败：该处理器被跳过，通过 `handler_error` 报告，然后继续执行剩余处理器。唯一例外是 `before_tool`，它会以关闭方式失败——处理器抛错会阻止工具。不能因为策略处理器损坏，就放行它本来可能阻止的工具。
 - 进入持久状态的钩子结果必须先持久化再继续执行：`before_run` 的输出写入 `operation_started` 记录，`before_tool` 的有效参数写入 `tool_started` 记录。
@@ -1311,9 +1311,113 @@ Case 4 — a branch still ends at an entry that has children.
 
 每个恢复查询都是一次索引定位加有界扫描：按 `(lane, type, seq)` 查未结束操作；按 `(lane, type, op_kind, seq)` 查最近一次运行类型开始；同一索引取得操作之后的记录；再从该 lane 叶节点用上述读取计划获取自有条目。不会触碰其他 lane 的活动数据。
 
-## 14. Harness 内部实现
+## 14. Agent 循环基础构件
 
-下列代码是 Harness 行为规范。实时调用与恢复调用执行同一套过程：`prompt()` 写入 `operation_started` 后调用 `runProcedure()`；`resume()` 在操作已经记录的前提下调用它。全部状态都按 lane 隔离，不同 lane 的过程可以并发，只有存储追加路径共享。
+`agent-loop.ts` 被拆分为多个基础构件。这些构件不持有持久状态，也不了解会话、记录或 lane。Harness 负责组合这些构件，并在各阶段之间插入持久化写入。现有 `agentLoop` / `runAgentLoop` API 仍保留在该文件中，并以相同构件的轻量组合实现；其当前签名和行为保持不变，现有调用方无需修改。
+
+### 流式生成一条助手响应
+
+```ts
+export interface StreamAssistantConfig {
+  model: Model;
+  systemPrompt?: string;
+  tools?: AgentTool[];
+  /** AgentMessage[] → AgentMessage[]. Pruning, injection. */
+  transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
+  /** AgentMessage[] → provider messages. */
+  toProviderMessages: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+  /** Dispatch. models.streamSimple resolves auth per request (credential
+      store, expiring tokens, header merge, env, baseUrl) — no auth surface
+      on this config. streamFn overrides dispatch for tests. */
+  models: Models;
+  streamFn?: StreamFn;
+  /** SimpleStreamOptions carries apiKey/headers/env overrides, transport,
+      timeouts, metadata, deferred — and onPayload/onResponse, the mounting
+      points for the before_payload and after_response hooks. */
+  streamOptions?: SimpleStreamOptions;
+  signal?: AbortSignal;
+}
+
+/** One provider request. Emits message_start / message_update / message_end
+    to the sink; returns the final assistant message. Provider errors are
+    in-band: stopReason "error" | "aborted" | "deferred". Does not mutate
+    its inputs — persistence is the caller's job. */
+export function streamAssistant(
+  messages: AgentMessage[],
+  config: StreamAssistantConfig,
+  emit: AgentEventSink,
+): Promise<AssistantMessage>;
+```
+
+### 工具执行
+
+每次工具调用分为三个阶段并分别暴露，因为 Harness 需要在阶段之间插入写入，而恢复流程需要跳过阶段 1，直接执行阶段 2 和阶段 3：
+
+```ts
+type PreparedToolCall  = { kind: "prepared"; toolCall: AgentToolCall; tool: AgentTool; args: unknown };
+type ImmediateOutcome  = { kind: "immediate"; result: AgentToolResult; isError: true };
+                         // unknown tool, invalid args, blocked, aborted
+type FinalizedToolCall = { toolCall: AgentToolCall; result: AgentToolResult; isError: boolean };
+
+/** Phase 1 — clearance. Tool lookup, prepareArguments, schema validation,
+    beforeToolCall (may block), abort checks. No effect starts here. */
+export function prepareToolCall(
+  toolCall: AgentToolCall, tools: AgentTool[], callbacks: ToolCallbacks, signal?: AbortSignal,
+): Promise<PreparedToolCall | ImmediateOutcome>;
+
+/** Phase 2 — the effect. Streams tool_execution_update via the sink and
+    drains pending update events before resolving. Never throws; failures
+    become error results. */
+export function executeToolCall(
+  prepared: PreparedToolCall, emit: AgentEventSink, signal?: AbortSignal,
+): Promise<{ result: AgentToolResult; isError: boolean }>;
+
+/** Phase 3 — afterToolCall patch, field by field; a throwing callback
+    becomes an error result. */
+export function finalizeToolCall(
+  prepared: PreparedToolCall, executed: { result; isError }, callbacks: ToolCallbacks, signal?: AbortSignal,
+): Promise<FinalizedToolCall>;
+
+/** content ?? [] normalization, addedToolNames passthrough, timestamp. */
+export function createToolResultMessage(finalized: FinalizedToolCall): ToolResultMessage;
+export function createErrorToolResult(text: string): AgentToolResult;
+
+export interface ToolCallbacks {
+  beforeToolCall?(call, args, signal): Promise<{ block?: { reason: string } } | undefined>;
+  afterToolCall?(call, result, isError, signal): Promise<ToolResultPatch | undefined>;
+  /** Between phases 1 and 2: the durability point. The harness writes its
+      tool_started record here. Called in source order in both modes —
+      preparation is always sequential. */
+  onToolStart?(call: AgentToolCall, effectiveArgs: unknown): Promise<void>;
+  /** After phase 3, before the result message is emitted; source order.
+      The harness appends the result entry here. */
+  onToolResult?(message: ToolResultMessage): Promise<void>;
+}
+
+/** The batch driver. Rules, preserved from the current loop:
+    - stopReason "length" fails every call without executing: streamed
+      arguments are salvage-parsed and can validate while silently
+      truncated; none are safe.
+    - Mode: sequential when options.toolExecution === "sequential" or when
+      any called tool declares executionMode "sequential"; else parallel.
+    - Parallel mode: phase 1 and onToolStart run sequentially in source
+      order; phase 2 runs concurrently; phases 3, onToolResult, and message
+      emission happen in source order after all executions settle.
+    - Abort: no further calls are prepared; already-executing calls settle.
+    - terminate: true when every finalized result sets terminate. */
+export function executeToolBatch(
+  assistant: AssistantMessage, tools: AgentTool[], callbacks: ToolCallbacks,
+  options: { toolExecution?: "sequential" | "parallel" }, emit: AgentEventSink, signal?: AbortSignal,
+): Promise<{ messages: ToolResultMessage[]; terminate: boolean }>;
+```
+
+### 兼容包装层
+
+`agent-loop.ts` 现有公共接口不得发生破坏性变更。当前每项导出都必须保持其签名和行为，包括 `agentLoop`、`agentLoopContinue`、`runAgentLoop`、`runAgentLoopContinue`、`AgentEventSink`，以及它们使用的配置接口（包括 `getSteeringMessages`、`getFollowUpMessages`、`prepareNextTurn`、`shouldStopAfterTurn`、`beforeToolCall`、`afterToolCall` 和事件顺序）。这些接口会重新实现为 `streamAssistant` 与 `executeToolBatch` 的轻量组合，不引入持久化，也不引入新语义。验收标准是现有 `agent-loop` 和 `agent` 测试套件无需修改即可通过。
+
+## 15. Harness 内部实现
+
+下列代码基于第 14 节的基础构件，规定 Harness 的行为。实时调用与恢复调用执行同一套过程：`prompt()` 写入 `operation_started` 后调用 `runProcedure()`；`resume()` 在操作已经记录的前提下调用它。全部状态都按 lane 隔离，不同 lane 的过程可以并发，只有存储追加路径共享。
 
 两个内部错误类用于控制流程。`RunFailed` 转换为结果为 `failed` 的 `operation_finished`；`AppendFailed` 转换为 Harness 故障。两者都不会逃逸到调用方。第三个信号 `Park` 不是错误：延迟句柄持久化后，它会展开调用栈并挂起运行。
 
@@ -1328,7 +1432,7 @@ interface LaneState {
     intent: OperationStarted["intent"];
     aborting: boolean;
     attempts: number;                       // current task
-    toolBatch: null | ToolBatchState;
+    toolBatch: null | ToolBatchState;       // calls × { started?, resultExists }
     missingInitialMessages: ProvisionedEntry[];
     pendingSteer: ProvisionedEntry[];
     pendingFollowUp: ProvisionedEntry[];
@@ -1381,7 +1485,9 @@ async function driverLoop(): Promise<RunResult> {
     // step
     if (needsAssistant()) {                                     // newest own entry is user/tool result
       const assistant = await stepTask();                       // may throw RunFailed, Park
-      if (hasToolCalls(assistant)) await executeToolBatch(assistant);
+      if (hasToolCalls(assistant) && assistant.stopReason !== "aborted") {
+        await runToolBatch(assistant);
+      }
       continue;                                                 // fresh checkpoint
     }
 
@@ -1399,6 +1505,8 @@ async function driverLoop(): Promise<RunResult> {
   }
 }
 
+// ── steps: streamAssistant with durability around it ────────────────────
+
 async function stepTask(): Promise<AssistantMessage> {
   while (true) {
     const attempt = op.attempts + 1;
@@ -1406,59 +1514,109 @@ async function stepTask(): Promise<AssistantMessage> {
       await view.append(errorAssistantEntry());                 // transcript records the give-up
       throw new RunFailed("retries_exhausted");
     }
-    const systemPrompt = op.intent.systemPromptOverride ?? await evalSystemPrompt();
-    const context = await hooks.run("transform_context", { messages: await contextMessages() });
     const options = await hooks.run("before_request", { model, task: "step", attempt, streamOptions });
 
     await appendRecord({ type: "task_attempt", task: "step", attempt });
     try {
-      const response = await streamRequest(context, options);   // before_payload runs inside
-      const final = (await hooks.run("after_response", response))?.message ?? response.message;
+      const final0 = await streamAssistant(await contextMessages(), {
+        model,
+        systemPrompt: op.intent.systemPromptOverride ?? await evalSystemPrompt(),
+        tools: activeTools(),
+        transformContext: (m, s) => hooks.run("transform_context", { messages: m }, s),
+        toProviderMessages,
+        models,
+        streamOptions: {
+          ...options.streamOptions,
+          onPayload:  (p, m) => hooks.run("before_payload", { model: m, payload: p }),
+          onResponse: (r, m) => captureForAfterResponse(r),     // status/headers for after_response
+        },
+        signal: abortSignal,
+      }, emitLaneEvents);
+
+      const final = (await hooks.run("after_response", final0))?.message ?? final0;
       await view.append(assistantEntry(final));
       if (final.stopReason === "deferred") {
         emit({ type: "run_suspend", runId: op.id, deferred: final.deferred });
         throw new Park(final.deferred);                         // unwind; lane suspends
       }
-      return final;
-    } catch (e) {
-      if (e instanceof Park) throw e;
-      if (!isRetryable(e)) { await view.append(errorAssistantEntry(e)); throw new RunFailed(e); }
-      await backoff(attempt);                                   // retry events around this
+      if (final.stopReason === "error" && isRetryable(final)) {
+        await backoff(attempt);                                 // retry events around this
+        continue;
+      }
+      return final;                                             // incl. terminal error, aborted:
+    } catch (e) {                                               // the loop closes the run normally
+      if (e instanceof Park || e instanceof RunFailed) throw e;
+      throw new AppendFailed(e);                                // only appends throw here
     }
   }
 }
 
 async function redeemDeferred(): Promise<void> {
-  const result = await fetchDeferred(model, op.deferred);       // effect-free; no records
-  const final = await result.result();
+  const stream = provider.fetchDeferred(model, op.deferred);    // effect-free; no records
+  const final = await stream.result();
   if (final.stopReason === "deferred") throw new Park(op.deferred);   // still pending; re-suspend
   if (final.stopReason === "error") return;                     // attempt failed; loop retries
   await view.append(assistantEntry(final));                     // redeemed
 }
 
-// ── tools ───────────────────────────────────────────────────────────────
+// ── tools: executeToolBatch with durability callbacks ───────────────────
 
+/** The live path. tool_started records and result entries are written by
+    the callbacks, in source order in both execution modes. */
+async function runToolBatch(assistant: AssistantMessage): Promise<void> {
+  const resultIds = new Map<string, string>();                  // toolCallId → provisioned id
+
+  const { messages } = await executeToolBatch(assistant, activeTools(), {
+    beforeToolCall: async (call, args, signal) => {
+      const r = await hooks.run("before_tool", { toolCallId: call.id, toolName: call.name, args });
+      return r?.block ? { block: r.block } : undefined;         // hook may also patch args
+    },
+    onToolStart: async (call, effectiveArgs) => {
+      const resultEntryId = createEntryId();
+      resultIds.set(call.id, resultEntryId);
+      await appendRecord({ type: "tool_started",
+        assistantEntryId: op.newestAssistantId, toolIndex: indexOf(call),
+        toolCallId: call.id, toolName: call.name,
+        effectiveArgs, resultEntryId, replay: declaredReplay(call) });
+    },
+    afterToolCall: (call, result, isError, signal) =>
+      hooks.run("after_tool", { toolCallId: call.id, toolName: call.name, ...result, isError }),
+    onToolResult: async (message) => {
+      // Blocked/invalid calls have no tool_started and no provisioned id;
+      // their error result entry gets a fresh id (section 5).
+      await appendIfMissing(resultEntry(resultIds.get(message.toolCallId) ?? createEntryId(), message));
+    },
+  }, { toolExecution: config.toolExecution }, emitLaneEvents, abortSignal);
+  // messages are already persisted via onToolResult; terminate feeds hasPendingWork()
+}
+
+/** The recovery path: per call, at its crash site. Uses phases 2 and 3
+    directly — phase 1 already happened; its outcome is the tool_started
+    record or its absence. */
 async function reconcileToolBatch(batch: ToolBatchState): Promise<void> {
   for (const call of batch.calls) {                             // source order
     if (call.resultExists) continue;
     if (call.started) {
       if (call.started.replay === "safe" && currentDeclaration(call) === "safe") {
-        const result = await executeTool(call.started.toolName, call.started.effectiveArgs);
-        const patched = await hooks.run("after_tool", { ...call, ...result });
-        await appendIfMissing(resultEntry(call.started.resultEntryId, patched ?? result));
+        const prepared = { kind: "prepared", toolCall: call.toolCall,
+                           tool: toolByName(call.started.toolName),
+                           args: call.started.effectiveArgs };   // persisted, not re-derived
+        const executed  = await executeToolCall(prepared, emitLaneEvents, abortSignal);
+        const finalized = await finalizeToolCall(prepared, executed, { afterToolCall }, abortSignal);
+        await appendIfMissing(resultEntry(call.started.resultEntryId, createToolResultMessage(finalized)));
       } else {
         await appendIfMissing(syntheticResult(call.started.resultEntryId, "interrupted"));
       }
     } else {
-      await executeToolNormally(call);   // validate → before_tool → block? error entry
-    }                                    //   : tool_started → execute → after_tool → result
+      await runToolBatchForSingleCall(call);   // full path: phase 1 → record → 2 → 3
+    }
   }
 }
 
 // ── abort ───────────────────────────────────────────────────────────────
 
 async function abortPath(): Promise<RunResult> {
-  if (op.deferred) await cancelDeferred(model, op.deferred);    // best effort
+  if (op.deferred) await provider.cancelDeferred?.(model, op.deferred);   // best effort
   for (const call of op.toolBatch?.calls ?? []) {
     if (call.resultExists) continue;
     await appendIfMissing(syntheticResult(idFor(call), call.started ? "interrupted" : "aborted"));
@@ -1511,14 +1669,28 @@ async function navigationProcedure(): Promise<NavigationResult> {
 }
 ```
 
+Harness 钩子与基础构件的接线关系如下：
+
+| Harness 钩子 | 基础构件中的插入点 |
+|---|---|
+| `transform_context` | `StreamAssistantConfig.transformContext` |
+| `before_request` | 调用 `streamAssistant` 前，用于调整流选项 |
+| `before_payload` | 流函数内部的提供商层 |
+| `after_response` | `streamAssistant` 返回后、追加条目前 |
+| `before_tool` | `ToolCallbacks.beforeToolCall`（阶段 1） |
+| `after_tool` | `ToolCallbacks.afterToolCall`（阶段 3） |
+| —（记录写入） | `ToolCallbacks.onToolStart` / `onToolResult` |
+
 说明：
 
 - 运行中的自动压缩由 `summaryTask("compaction")` 加压缩条目构成，记录归属于当前运行，不会嵌套出新操作。
 - 代码中不存在单独的“任务中途崩溃”状态：被中断的尝试就是一条没有结果条目的尝试记录，循环会根据上限决定重试还是抛出 `RunFailed`。
+- 并行批次与崩溃位置可以组合处理：阶段 1 串行遍历期间，`tool_started` 记录按来源顺序写入，因此批次中途崩溃只会留下按来源顺序排列的记录前缀；其中部分调用可能已有结果，部分尚无结果，第 6 节表格分别适用于每个调用。
+- `stopReason: "aborted"` 的助手消息不执行工具；合成工具结果由 `abortPath()` 负责。
 - 每次真正抵达结束边界时都会触发 `before_run_end`，包括崩溃后再次抵达。因此它可能跨崩溃重复。不能重复执行的处理器需要自行持久记录标记。
 - 一项实现策略仍未决定：当提供商尚未准备好时，`resume()` 是否在 `fetchDeferred` 内等待（`wait` 选项），还是立即重新挂起。
 
-## 15. pi-ai：延迟请求
+## 16. pi-ai：延迟请求
 
 Harness 建立在以下提供商接口之上。全部选项都按请求传入；自定义提供商也可以用同一形状封装批处理 API。
 
@@ -1573,7 +1745,7 @@ export interface ProviderStreams {
 
 延迟助手消息携带句柄而不是内容：投影到提供商上下文时不产生任何消息，默认 `toProviderMessages` 会将它们丢弃。
 
-## 16. 分叉与子智能体
+## 17. 分叉与子智能体
 
 会话仓库只提供一种复制原语：
 
@@ -1595,7 +1767,7 @@ repo.create({ id?, parentSessionId? }): Promise<Session>;
 - 子智能体工具可以根据调用确定性地推导子会话 ID（`f(parentSessionId, toolCallId)`）。安全重放会重新连接到同一子会话，而不会再创建一个副本；即使崩溃吞掉工具结果，子会话仍可从父会话发现。
 - 策略重申：需要与频道共享历史的平台线程应使用同一会话的 lane；需要隔离时才使用分叉，例如子智能体、导出和克隆。若不需要隔离，子智能体也可以在父会话的某个 lane 上运行。
 
-## 17. 遥测
+## 18. 遥测
 
 这是独立于事件（公开观察）和钩子（控制）的进程内诊断通道。它与厂商无关：Pi 发出结构化 span 事件，订阅者把它们转换为 OTel、日志或指标。核心包不导入 OTel 或 Node 专用 API。机制和适配器见 `packages/agent/docs/observability.md`；其中的事件名称由本文词汇取代。
 
@@ -1618,26 +1790,26 @@ pi.session.append        entry/record type, seq
 
 安全要求：默认载荷只包含标识符、计数、时长、停止原因和状态码，绝不包含提示词、补全、工具参数、工具输出或请求头。内容采集只能通过订阅者配置中的脱敏钩子显式启用。订阅者始终被动：自身错误会被吞掉；导出、采样和清洗由订阅者负责。
 
-## 18. 开放问题
+## 19. 开放问题
 
 1. **按 lane 注册钩子和事件。** 目前注册行为是 Harness 全局的，每个载荷携带 `lane`，处理器自行过滤。是否还需要 `lane.hooks.on(...)` 形式的作用域交付，例如只针对某个 Slack 线程的 `before_tool` 策略？全局加 lane 更通用，但会让每个有作用域的消费者重复过滤。
 2. **记录与复制。** Lane 操作日志是没有父链接的扁平序列，因为一个 lane 只有一个写者，顺序就等于因果关系。复制或合并已经分叉的会话副本需要显式因果关系——父链接或等价机制。该能力不在范围内（第 1 节），这里记录下来，明确扁平编码是一项有意识的取舍。
-3. **分叉与 lane。** `scope: "tree"` 时如何处理 lane 仍待定（第 16 节）。
+3. **分叉与 lane。** `scope: "tree"` 时如何处理 lane 仍待定（第 17 节）。
 
-## 19. 测试策略
+## 20. 测试策略
 
 待全文端到端评审完成后补充。已确定的原则：内存后端是参考实现；等价性测试针对三个后端运行；崩溃位置测试遵循第 6 节轨迹。
 
-## 20. 实现顺序
+## 21. 实现顺序
 
 待全文端到端评审完成后补充。
 
-## 21. 必读材料
+## 22. 必读材料
 
 全新的实现会话应按以下顺序阅读。本文档优先于任何旧设计；`harness.md` 是本设计的 v1 版本，与本文冲突时不得继续沿用。
 
 1. `packages/agent/docs/harness-v2.md`——本文档。
-2. `packages/agent/src/agent-loop.ts`——需要拆成步骤原语的循环。
+2. `packages/agent/src/agent-loop.ts`——需要拆分成第 14 节所述基础构件的循环。
 3. `packages/agent/src/agent.ts`——队列、续接、中止和结清语义，应在精神上保留。
 4. `packages/agent/src/harness/agent-harness.ts`——将被替换的 Harness。
 5. `packages/agent/src/harness/types.ts`——当前条目联合和存储契约。

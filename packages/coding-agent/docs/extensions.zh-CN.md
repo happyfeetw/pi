@@ -1562,6 +1562,27 @@ const userScoped = commands.filter((command) => command.sourceInfo.scope === "us
 
 为指定 `customType` 的自定义消息注册 TUI 渲染器。自定义消息由 `pi.sendMessage()` 创建，并进入大语言模型上下文。参见[自定义 UI](#自定义-ui)。
 
+### pi.registerMarkdownTransformer(transformer)
+
+为普通用户文本、助手文本和思考区块中的 Markdown 注册转换器。转换器按扩展加载顺序运行；每个转换器都会收到前一个转换器返回的 Markdown。整个转换链结束后，Pi 使用内置渲染器显示转换后的内容。
+
+转换器接收 Markdown 字符串以及包含以下字段的上下文：
+
+- `messageType`：`"user"`、`"assistant"` 或 `"assistant-thinking"`
+- `isStreaming`：助手消息部分更新时为 `true`；用户消息、最终助手消息和恢复的消息为 `false`
+- `availableWidth`：转换后的 Markdown 内容可使用的精确终端列数
+
+返回转换后的 Markdown：
+
+```typescript
+pi.registerMarkdownTransformer((markdown, { messageType, isStreaming }) => {
+  if (isStreaming || messageType === "assistant-thinking") return markdown;
+  return markdown.replaceAll("-->", "→");
+});
+```
+
+某个转换器抛错时，Pi 会保留此前已经得到的 Markdown，并继续运行下一个转换器。该钩子只影响显示：会话和模型上下文中的原始消息保持不变。新用户消息、助手流式更新、恢复的会话消息以及终端宽度变化都会触发它，因此转换器应保持同步且开销低。
+
 ### pi.registerEntryRenderer(customType, renderer)
 
 为指定 `customType` 的自定义条目注册 TUI 渲染器。自定义条目由 `pi.appendEntry()` 创建，不进入大语言模型上下文。

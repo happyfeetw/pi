@@ -444,6 +444,7 @@ Pi 默认按工具发送 `eager_input_streaming: true`。如果代理或 Anthrop
 | `supportsDeveloperRole` | 使用 `developer` 还是 `system` role |
 | `supportsReasoningEffort` | 是否支持 `reasoning_effort` 参数 |
 | `supportsUsageInStreaming` | 是否支持 `stream_options: { include_usage: true }`，默认 `true` |
+| `supportsFinishReason` | 流式响应是否包含 `finish_reason`。设为 `false` 时，Pi 会在流结束时推断 `stop` 或 `toolUse`。默认 `true`。 |
 | `maxTokensField` | 使用 `max_completion_tokens` 还是 `max_tokens` |
 | `requiresToolResultName` | 工具结果消息是否需要包含 `name` |
 | `requiresAssistantAfterToolResult` | 工具结果后接用户消息之前，是否需要插入助手消息 |
