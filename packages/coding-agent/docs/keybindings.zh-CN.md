@@ -78,16 +78,18 @@
 | `tui.select.confirm` | `enter` | 确认选择 |
 | `tui.select.cancel` | `escape`、`ctrl+c` | 取消选择 |
 
-### TUI 备用屏幕视口
+### TUI 全屏视口
 
-这些操作仅在使用 `--alt` 启动交互模式时生效。触控板双指滚动和鼠标滚轮也可以滚动视口。单击 OSC 8 超链接会通过默认处理程序打开链接；按住鼠标主键拖动可选择当前可见文本，并将其复制到剪贴板。
+这些操作在交互模式使用 `--ui-mode fullscreen` 时生效，并作用于主要的对话记录滚动区域。触控板双指滚动和鼠标滚轮会滚动指针下方的区域；指针位于固定的编辑器、状态栏或页脚停靠区时，则回退为滚动对话记录。单击 OSC 8 超链接会通过默认处理程序打开链接；按住鼠标主键拖动可选择文本并复制到剪贴板，在对话记录顶部或底部边缘按住时还会自动滚动到屏幕外内容。
 
 | 快捷键 ID | 默认按键 | 说明 |
 |--------|---------|-------------|
-| `tui.altScreen.pageUp` | `shift+pageUp` | 向上滚动一页 |
-| `tui.altScreen.pageDown` | `shift+pageDown` | 向下滚动一页 |
-| `tui.altScreen.top` | `ctrl+home` | 滚动到文档开头 |
-| `tui.altScreen.bottom` | `ctrl+end` | 滚动到文档末尾并跟随新输出 |
+| `tui.altScreen.pageUp` | `pageUp` | 对话记录向上滚动一页 |
+| `tui.altScreen.pageDown` | `pageDown` | 对话记录向下滚动一页 |
+| `tui.altScreen.previousPrompt` | `ctrl+shift+up` | 跳到上一条带标记的消息 |
+| `tui.altScreen.nextPrompt` | `ctrl+shift+down` | 跳到下一条带标记的消息 |
+| `tui.altScreen.top` | `home` | 滚动到对话记录开头 |
+| `tui.altScreen.bottom` | `end` | 滚动到对话记录末尾并跟随新输出 |
 
 ### 应用
 

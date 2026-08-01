@@ -1,17 +1,18 @@
 # Pi 从入门到二次开发：基于当前源码的完整教程
 
-<!-- tutorial-version: 1.1.0 -->
+<!-- tutorial-version: 1.2.0 -->
 
 > 本教程面向希望使用、扩展或嵌入 Pi 的中文开发者。内容以当前仓库源码为准，配合仓库中的中英文文档进行解释，而不是只复述产品介绍。
 >
-> 教程版本：`v1.1.0`
+> 教程版本：`v1.2.0`
 >
-> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0（含 `[Unreleased]` 变更），上游提交 `74caa2649f10`，2026-07-31。
+> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0（含 `[Unreleased]` 变更），上游提交 `4488ad55c18f`，2026-08-01。
 
 ## 修订记录
 
 | 版本 | 日期 | 源码基线 | 修订说明 | 对应课件 |
 |---|---|---|---|---|
+| `v1.2.0` | 2026-08-01 | `4488ad55c18f` | 新增全屏 TUI 固定停靠区、布局与滚动条语义；补充 `pi-client`、新 `PiServer`、coding-agent `RemoteSession` 的远程会话链路；把 Harness 持久化模型更新为调用方持有的 `SessionStore`、`SessionRepository` 与可组合搜索。 | [pi-course-v1.2.0.zh-CN.pptx](pi-course-v1.2.0.zh-CN.pptx) |
 | `v1.1.0` | 2026-07-31 | `74caa2649f10` | 新增主屏幕/备用屏幕 TUI、Markdown 显示转换器、AgentHarness 关闭生命周期和实验性 `pi-protocol` 的架构边界；补充缺少 `finish_reason` 的提供商兼容语义，并继续明确 Harness v2 属于目标设计。 | [pi-course-v1.1.0.zh-CN.pptx](pi-course-v1.1.0.zh-CN.pptx) |
 | `v1.0.1` | 2026-07-30 | `bb226f9c1f38` | 区分规范化与原始停止原因，补充资源来源契约、嵌套 worktree 上下文去重边界和 TypeBox 1.3 迁移提示，并明确 Harness v2 仍是待实现设计稿。 | [pi-course-v1.0.1.zh-CN.pptx](pi-course-v1.0.1.zh-CN.pptx) |
 | `v1.0.0` | 2026-07-29 | `027a5847901b` | 首次发布。覆盖安装与认证、运行模式、启动流程、架构、请求时序、会话树与 ER 设计、扩展、SDK、RPC、请求级网络注入和安全边界。 | [pi-course-v1.0.0.zh-CN.pptx](pi-course-v1.0.0.zh-CN.pptx) |
@@ -23,11 +24,11 @@
 Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 
 - 当前 `pi` CLI 的默认路径使用 `packages/coding-agent/src/core/session-manager.ts`，把会话保存为追加式 JSONL 文件。
-- `packages/agent/src/harness/` 提供更通用的 Harness（智能体运行框架）和存储接口；`packages/storage/sqlite-node/` 是它的 SQLite 实现之一。
+- `packages/agent/src/harness/` 提供更通用的 Harness（智能体运行框架）、`SessionRepository` 与 `SessionStore` 接口；`packages/storage/sqlite-node/` 提供可组合的 SQLite 会话存储与搜索实现。
 - SQLite 包已经有真实代码和表结构，但当前 `pi` CLI 并没有默认改用它。因此，本教程讲 CLI 会话时以 JSONL 为准；讲 ER（实体关系）设计时，再单独说明 Harness/SQLite 的关系模型。
 - `packages/agent/docs/harness-v2.md` 描述的是下一版 Durable AgentHarness 的目标设计，包括 lane（执行通道）、持久操作日志、恢复执行和延迟请求等概念；在本教程的源码基线中，其测试策略与实现顺序仍是 TODO，现行 Harness/SQLite 代码也尚未实现这些 v2 契约。
 - 当前 `AgentHarness.shutdown()` 是已经实现的实例关闭生命周期；它与 Harness v2 设计稿中的 `close()` 不是同一语义，不能混写。
-- `@earendil-works/pi-protocol` 是新增的实验性远程会话协议库，但仓库内的 CLI、coding-agent 和 server 尚未接入它。它不是现行 `pi --mode rpc` JSONL 协议的替代品，也不是可直接启动的远程服务。
+- `@earendil-works/pi-protocol` 已由新的 `@earendil-works/pi-client` 和 `PiServer` 会话服务接入；coding-agent 也提供了基于客户端的 `RemoteSession` 协调层。但现有 `server` CLI、旧 supervisor（监督进程）和 `pi --mode rpc` JSONL 控制面尚未被这条新链路替换，仓库也还没有默认的 coding-agent 服务端 backend（后端适配器）。
 
 这一区分很重要。把 Harness 设计稿或 SQLite 表结构直接描述成当前 CLI 的默认持久化机制，会与实际代码不符。
 
@@ -43,8 +44,9 @@ Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 6. 编写最小 TypeScript 扩展，注册命令、工具和安全门禁。
 7. 使用 SDK 或 RPC 把 Pi 嵌入自己的应用。
 8. 在主屏幕与备用屏幕 TUI 之间做选择，并编写只影响显示的 Markdown 转换器。
-9. 区分现行 RPC 与实验性 `pi-protocol` 的职责边界。
-10. 正确认识项目信任与系统隔离的边界。
+9. 区分现行 RPC 与 `pi-protocol`、`PiClient`、`PiServer` 远程会话链路的职责边界。
+10. 理解 Harness 的 `SessionStore` 所有权、repository 与搜索组合方式。
+11. 正确认识项目信任与系统隔离的边界。
 
 ## 2. Pi 是什么
 
@@ -197,7 +199,7 @@ flowchart TD
     H -- 否 --> J[打印模式]
 ```
 
-### 4.1 交互式 TUI 的两种渲染器
+### 4.1 交互式 TUI 的普通与全屏模式
 
 交互模式默认使用主屏幕渲染器：
 
@@ -205,18 +207,22 @@ flowchart TD
 pi
 ```
 
-`TuiMainScreen` 在终端主缓冲区中做差量更新，并保留终端自身的 scrollback（回滚历史）。需要由 Pi 管理固定高度视口时，可以显式启用备用屏幕：
+`TuiMainScreen` 在终端主缓冲区中做差量更新，并保留终端自身的 scrollback（回滚历史）。需要由 Pi 管理固定高度视口时，可以显式启用实验性的全屏模式：
 
 ```bash
-pi --alt
+pi --ui-mode fullscreen
 ```
 
-`TuiAltScreen` 进入终端备用缓冲区，支持鼠标滚轮或触控板、可配置的翻页与首尾跳转、OSC 8 链接点击，以及拖动选择后通过 OSC 52 复制。流式输出到达底部时会自动跟随；用户向上滚动后，新增内容不会抢走当前视口。退出时 Pi 会恢复主缓冲区，并打印完整的最终文档。
+`--alt` 仍作为兼容别名解析为 `fullscreen`，但公开帮助和文档以 `--ui-mode` 为准。也可以在 `/settings` 中把 `uiMode` 设为 `fullscreen`，重启后生效。
+
+`TuiAltScreen` 进入终端备用缓冲区，把 header、已加载资源和消息组成可滚动的对话记录；排队消息、工作状态、扩展挂件、编辑器和页脚组成固定在底部的 dock（停靠区）。它支持鼠标滚轮或触控板、可配置的翻页与消息标记跳转、OSC 8 链接点击、边缘自动滚动选择，以及拖动选择后通过 OSC 52 复制。流式输出到达底部时会自动跟随；用户向上滚动后，新增内容不会抢走当前视口。退出时 Pi 会恢复主缓冲区，并打印完整的最终文档。
+
+全屏滚动条由 `fullscreenScrollbar` 控制：`auto` 在滚动时暂时显示，`always` 保留最右侧一列并持续显示，`hidden` 隐藏。主题可选的 `scrollbarThumb` 颜色没有配置时回退到 `selectedBg`。
 
 两种模式有一个图片兼容边界：
 
 - Kitty 和 Ghostty 等支持 Kitty 图形协议的终端可以在备用屏幕中显示并裁剪行内图片。
-- iTerm2 的行内图片协议不能删除或裁剪既有放置，因此 `--alt` 下会退化为文本占位；默认主屏幕模式仍可显示 iTerm2 行内图片。
+- iTerm2 的行内图片协议不能删除或裁剪既有放置，因此 `fullscreen` 下会退化为文本占位；默认普通模式仍可显示 iTerm2 行内图片。
 
 如果直接使用 `@earendil-works/pi-tui`，`TUI` 现在是共享接口，不再是可直接构造的类。应用应创建具体渲染器：
 
@@ -262,9 +268,9 @@ flowchart TD
     L --> M[AgentSessionRuntime]
     M --> N{运行模式}
     N -- interactive --> O[InteractiveMode]
-    O --> O1{--alt?}
+    O --> O1{uiMode=fullscreen?}
     O1 -- 否 --> O2[TuiMainScreen]
-    O1 -- 是 --> O3[TuiAltScreen]
+    O1 -- 是 --> O3[TuiAltScreen + constrained layout]
     N -- print/json --> P[runPrintMode]
     N -- rpc --> Q[runRpcMode]
 ```
@@ -273,7 +279,7 @@ flowchart TD
 
 1. 恢复其他目录中的会话时，最终 `cwd` 以会话为准，因此项目设置、模型注册和资源加载也要重新按该目录创建。
 2. 项目信任完成前，只允许用户级、全局和 CLI `-e` 指定的扩展参与；项目扩展不能先于信任判定运行。
-3. `--alt` 只改变完整交互模式的 TUI 渲染器；打印、JSON、RPC、配置选择器和启动前 UI 不会因此切换协议或状态模型。
+3. `--ui-mode fullscreen` 只改变完整交互模式的 TUI 渲染器与组件布局；打印、JSON、RPC、配置选择器和启动前 UI 不会因此切换协议或状态模型。
 
 ## 6. 单体仓库架构
 
@@ -285,9 +291,10 @@ flowchart TD
 | `@earendil-works/pi-agent-core` | `Agent` 状态、消息队列、Agent 循环、工具调用协议 |
 | `@earendil-works/pi-ai` | 模型定义、提供商适配、认证、流式请求与响应 |
 | `@earendil-works/pi-tui` | 终端界面组件、共享 `TUI` 接口、主屏幕与备用屏幕渲染器 |
-| `@earendil-works/pi-protocol` | 实验性的远程会话 schema、CBOR 编解码与字节流分帧；尚未接入 Pi 运行时 |
-| `@earendil-works/pi-storage-sqlite-node` | 面向 agent-core Harness 的 Node.js SQLite 会话存储 |
-| `@earendil-works/pi-server` | 基于 coding-agent 的实验性服务端能力 |
+| `@earendil-works/pi-protocol` | 远程会话 schema、CBOR 编解码与长度分帧；由 client/server 使用，仍属实验性协议 |
+| `@earendil-works/pi-client` | 与运行时和 transport（传输）无关的远程会话客户端、会话 lease（租约）和 Unix socket 传输 |
+| `@earendil-works/pi-storage-sqlite-node` | 面向 agent-core Harness 的 Node.js SQLite `SessionStore` 与全文搜索 |
+| `@earendil-works/pi-server` | 实验性的可组合 `PiServer` 会话服务、Unix listener（监听器）、协议适配和旧 server 能力 |
 | `@earendil-works/pi-evals` | 私有评测运行器，用指定提供商和模型运行评测 |
 
 ### 6.2 架构图
@@ -323,8 +330,12 @@ flowchart TB
         Providers[提供商适配与流式传输]
     end
 
-    subgraph Wire["pi-protocol：实验性协议构件"]
-        Protocol[Schema / CBOR / 长度分帧]
+    subgraph Remote["实验性远程会话链路"]
+        Client[pi-client / SessionLease]
+        RemoteSession[coding-agent RemoteSession]
+        Protocol[pi-protocol：Schema / CBOR / 长度分帧]
+        Server[PiServer / listener]
+        Backend[PiSessionBackend]
     end
 
     subgraph IO["外部系统"]
@@ -353,13 +364,17 @@ flowchart TB
     ModelRuntime -->|每次请求可选注入 fetch| Providers
     Providers --> LLM
     Harness -. 可选存储接口 .-> SQLite
-    Host -. 自备 transport 与适配层 .-> Protocol
-    Protocol -. 尚未接入仓库运行时 .-> Session
+    Host --> RemoteSession
+    RemoteSession --> Client
+    Client --> Protocol
+    Protocol --> Server
+    Server --> Backend
+    Backend -. 由宿主接入实际会话运行时 .-> Session
 ```
 
 `pi-agent-core` 并不直接依赖 coding-agent 的 `ModelRuntime`。`createAgentSession()` 把 `modelRuntime.streamSimple()` 包装为 `streamFn` 注入 `Agent`，从而让通用循环保持在下层、认证和提供商编排留在产品层。
 
-图中 `pi-protocol` 到 `AgentSession` 的虚线表示“消费者需要自己实现适配”，不是现有调用链。当前仓库只有构建、发布和浏览器安全 smoke（冒烟）检查接线，没有 coding-agent、agent-core 或 server 的运行时导入。
+图中 `PiSessionBackend` 到 `AgentSession` 的虚线表示“宿主仍需提供实际后端适配”，不是当前 `pi` CLI 的默认调用链。协议编解码、客户端、服务端核心和 Unix socket 两端已经实现；旧 server CLI 与 coding-agent backend 的迁移仍未完成。
 
 ### 6.3 包依赖图
 
@@ -370,22 +385,26 @@ flowchart LR
     AI["@earendil-works/pi-ai"]
     TUI["@earendil-works/pi-tui"]
     Store["@earendil-works/pi-storage-sqlite-node"]
-    Protocol["@earendil-works/pi-protocol<br/>实验性、独立公共包"]
+    Protocol["@earendil-works/pi-protocol<br/>实验性协议"]
+    Client["@earendil-works/pi-client<br/>实验性客户端"]
     Server["@earendil-works/pi-server<br/>实验性"]
     Evals["@earendil-works/pi-evals<br/>私有评测"]
 
     Coding --> Core
     Coding --> AI
     Coding --> TUI
+    Coding --> Client
     Core --> AI
     Store --> Core
     Store --> AI
+    Client --> Protocol
+    Server --> Protocol
     Server --> Coding
     Evals -. 开发期依赖 .-> Coding
     Evals -. 模型评测 .-> AI
 ```
 
-`pi-protocol` 没有从 coding-agent、agent-core、server 或 TUI 指向它的运行时依赖边。它是可独立消费的协议构件，不应被放进当前 CLI 主调用链。
+`pi-client` 依赖 `pi-protocol`，新 `PiServer` 也依赖协议并负责与 `pi-ai` 领域对象之间的适配；coding-agent 的 `RemoteSession` 依赖 `pi-client`。这些依赖构成实验性的远程会话链路，但不属于当前 CLI 本地交互主调用链。
 
 ### 6.4 当前主调用链
 
@@ -811,7 +830,7 @@ erDiagram
 
 ## 11. Harness/SQLite 物理 ER 设计
 
-`packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql` 中已经定义了真实表结构，服务于 agent-core Harness 的存储接口：
+`packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql` 中已经定义了真实表结构，服务于 agent-core Harness 的 `SessionStore` 接口：
 
 ```mermaid
 erDiagram
@@ -868,6 +887,8 @@ erDiagram
 
 迁移脚本当前主要通过主键和索引表达关系，没有声明 SQL `FOREIGN KEY` 约束；图中的外键表示代码层面的逻辑引用。`session_entries` 还声明了 `UNIQUE(session_id, entry_seq)`，因此 `entry_seq` 只在会话内唯一，不是全表唯一。
 
+`createSqliteSessionSearch()` 会针对同一规范数据库按需创建 FTS5（全文搜索）虚拟表和同步 trigger（触发器）。搜索与持久化由两个可组合对象负责：`SessionStore` 管会话数据和资源生命周期，`SessionSearch` 只负责查询。
+
 ### 11.1 两条存储路径如何理解
 
 ```text
@@ -877,11 +898,15 @@ erDiagram
   → JSONL 文件
 
 通用 agent-core Harness
-  → SessionRepo / SessionStorage 接口
-  → JSONL 实现、内存实现或 sqlite-node 实现
+  → SessionRepository
+  → 调用方持有的 SessionStore
+  → JSONL、内存或 sqlite-node 实现
+  → 可选的扫描搜索或 SQLite FTS 搜索
 ```
 
 除非你正在直接使用 Harness API，否则不要假定启动 `pi` 后会创建 SQLite 数据库。
+
+当前所有权边界是：store 创建或加载 `SessionReader`，repository 把 reader 包装成唯一的已打开 `Session` 对象；repository 和 session 都不会替调用方释放 store。内存和 JSONL 存储按会话键串行化操作，SQLite 存储也确保同一数据库上的会话操作顺序一致，避免追加、读取、分叉和释放互相穿插破坏线性顺序。
 
 ### 11.2 当前 `AgentHarness.shutdown()` 的生命周期
 
@@ -1258,7 +1283,7 @@ sequenceDiagram
 6. 切换会话后，RPC 运行时会重新绑定扩展和事件订阅。
 7. `--no-tools` 只移除模型可调用的工具，不能阻止宿主直接发送 RPC `bash` 命令；如果宿主不应拥有执行能力，必须在宿主协议层和操作系统权限层同时限制。
 
-### 14.3 `pi-protocol` 与现行 RPC 的边界
+### 14.3 `pi-protocol`、Client/Server 与现行 RPC 的边界
 
 `@earendil-works/pi-protocol` 定义的是实验性远程会话二进制协议 v2。每条消息在 wire（线上字节格式）中由两部分组成：
 
@@ -1273,31 +1298,35 @@ sequenceDiagram
 - server/session snapshot（快照）是权威状态，带有 revision、会话摘要、transcript 和排队 steering；
 - progress 事件只是流式 UI 提示，不能单独归并成权威状态。
 
-它与当前 RPC 的关系如下：
+它与当前 RPC 及新远程会话实现的关系如下：
 
-| 维度 | `pi --mode rpc` | `@earendil-works/pi-protocol` |
+| 维度 | `pi --mode rpc` | `pi-protocol` + `pi-client` + `PiServer` |
 |---|---|---|
-| 当前状态 | 已接入 CLI，可直接运行 | 独立实验性公共库，尚未接入 CLI/server |
+| 当前状态 | 已接入 CLI，可直接运行 | 客户端、服务端核心和 Unix transport 已实现；backend 与旧 CLI 迁移未完成 |
 | 编码与分帧 | stdin/stdout 上的 JSONL | 4 字节长度前缀 + CBOR |
-| 提供内容 | 命令处理、AgentSession 接线、事件输出 | schema、类型、编解码、分帧与校验 |
-| transport | 标准输入输出 | 不内置；消费者提供保序字节流和关闭通知 |
-| 安全责任 | 宿主和操作系统负责权限边界 | 消费者另行实现令牌校验、认证、授权与帧限额 |
+| 提供内容 | 命令处理、AgentSession 接线、事件输出 | schema、请求关联、权威快照、会话租约、监听器、认证握手和会话服务核心 |
+| transport | 标准输入输出 | 根 client/server 与传输无关；另有 Node/Bun Unix socket 子路径 |
+| 安全责任 | 宿主和操作系统负责权限边界 | `PiServer` 校验 bearer token 和帧上限；宿主仍负责安全传输、授权、backend 与系统隔离 |
 | 兼容性 | 当前产品协议 | 实验性，无兼容性保证 |
 
-`pi-protocol` 的 schema 中出现 token、会话命令或快照，并不表示库会验证凭据、执行命令、保存会话或启动网络服务。消费者仍需提供 transport、服务端适配层、认证授权和实际的 AgentSession 生命周期。
+`PiClient` 不会自动重连。一个连接可附加多个会话，`SessionLease` 以 shared（共享）或 exclusive（独占）模式协调本地所有权；最后一个 lease 释放后才向服务端 detach（分离）。服务端或成功响应携带的 snapshot 是权威状态，progress 事件只用于流式呈现。
 
-## 15. SDK、RPC、CLI 和 `pi-protocol` 的取舍
+`PiServer` 通过 listener 接收有序字节连接，首条消息必须完成 token 和协议版本握手，再把命令转给 `PiSessionBackend`。同一个持久会话在进程内只打开一个 `PiSessionRuntime`，多个连接可以附加并接收快照或进度事件；冲突操作应由 runtime 拒绝，而不是由服务端悄悄排队。
 
-| 维度 | CLI/JSON | RPC | SDK | `pi-protocol` |
+coding-agent 的 `RemoteSession` 在 `PiClient` 之上进一步协调 open/create/submit/abort/reconnect 生命周期，并把权威 transcript snapshot 与 progress 合并为 UI 可消费状态。它是可复用控制器，不表示当前 `pi` CLI 已改为远程模式。
+
+## 15. SDK、RPC、CLI 和远程会话栈的取舍
+
+| 维度 | CLI/JSON | RPC | SDK | 远程会话栈 |
 |---|---|---|---|---|
-| 进程边界 | 独立进程 | 独立进程 | 同一 Node.js 进程 | 由消费者 transport 决定 |
-| 语言限制 | 无 | 无 | TypeScript/JavaScript | 线上格式与运行时无关；当前库为 TypeScript |
-| 集成难度 | 最低 | 中等 | 中等到高 | 高；需要服务端适配和安全层 |
-| API 控制粒度 | 参数与事件 | 命令、响应与事件 | 完整对象模型 | 远程会话命令、快照和进度 schema |
-| 故障隔离 | 进程级较好；不提供权限或数据隔离 | 进程级较好；不提供权限或数据隔离 | 与宿主共享进程 | 由消费者实现决定 |
-| 自定义资源 | CLI 参数与设置 | 与 CLI 一致 | 可注入 ResourceLoader | 不负责资源加载 |
-| 会话替换 | 命令行参数 | RPC 命令 | AgentSessionRuntime | 定义 create/attach/detach；不提供实现 |
-| 典型用途 | 自动化脚本 | IDE、桌面端、跨语言服务 | Node.js 产品与测试 | 自建远程 Pi 会话服务的协议构件 |
+| 进程边界 | 独立进程 | 独立进程 | 同一 Node.js 进程 | client 与 server 分离，由 transport 决定 |
+| 语言限制 | 无 | 无 | TypeScript/JavaScript | wire 格式与运行时无关；当前 client/server 为 TypeScript |
+| 集成难度 | 最低 | 中等 | 中等到高 | 高；需 backend、安全传输和部署生命周期 |
+| API 控制粒度 | 参数与事件 | 命令、响应与事件 | 完整对象模型 | 远程会话命令、权威快照、进度、租约和连接生命周期 |
+| 故障隔离 | 进程级较好；不提供权限或数据隔离 | 进程级较好；不提供权限或数据隔离 | 与宿主共享进程 | 连接和服务进程级；数据与权限隔离仍由宿主负责 |
+| 自定义资源 | CLI 参数与设置 | 与 CLI 一致 | 可注入 ResourceLoader | 由 `PiSessionBackend` 的实际 runtime 决定 |
+| 会话替换 | 命令行参数 | RPC 命令 | AgentSessionRuntime | create/attach/detach + shared/exclusive lease；RemoteSession 协调替换 |
+| 典型用途 | 自动化脚本 | IDE、桌面端、跨语言宿主 | Node.js 产品与测试 | 多会话远程服务、桌面/守护进程架构 |
 
 ## 16. 安全边界
 
@@ -1474,13 +1503,14 @@ pi --no-extensions
 6. `custom` 不进模型上下文，`custom_message` 会进入。
 7. SDK 适合同进程 Node.js 集成，RPC 适合跨进程和跨语言集成。
 8. `prompt` 的 RPC 成功响应不是任务完成信号，`agent_settled` 才是。
-9. 默认交互模式使用 `TuiMainScreen`；`pi --alt` 才启用应用自管视口的 `TuiAltScreen`。
+9. 默认交互模式使用 `TuiMainScreen`；`pi --ui-mode fullscreen` 启用带可滚动对话记录和固定底部停靠区的 `TuiAltScreen`。
 10. `registerMarkdownTransformer()` 只改 TUI 显示，不改会话或模型上下文。
-11. `pi-protocol` 是尚未接入运行时的实验性二进制协议构件，不是现行 JSONL RPC。
-12. `AgentHarness.shutdown()` 会永久关闭实例，不能用 `waitForIdle()` 或 Harness v2 的未来 `close()` 代替解释。
-13. 项目信任不是沙箱。
-14. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
-15. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
+11. `pi-protocol` 已由实验性的 `PiClient` 和 `PiServer` 使用，但它们尚未替换现行 JSONL RPC 或旧 server CLI。
+12. Harness 的持久化由调用方持有 `SessionStore`；`SessionRepository` 负责构造 `Session` 并可组合独立搜索实现。
+13. `AgentHarness.shutdown()` 会永久关闭实例，不能用 `waitForIdle()` 或 Harness v2 的未来 `close()` 代替解释。
+14. 项目信任不是沙箱。
+15. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
+16. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
 
 ## 21. 中英文文档与当前源码的已知漂移
 
@@ -1495,6 +1525,7 @@ pi --no-extensions
 | RPC 完成信号 | 个别示例在 `agent_end` 后结束 | 需要等待 `agent_settled` 才包含重试、压缩和后续消息 |
 | 扩展发现 | 文档主要写 `.ts` 与 `index.ts` | 实现也支持 `.js` 与 `index.js` |
 | Harness v2 | `harness-v2.md` 已扩充 Agent 循环基础构件、三阶段工具执行、lane、恢复和持久操作日志 | 当前仍是目标设计；`streamAssistant` 等设计接口尚未由现行 `agent-loop.ts` 导出 |
+| Harness v2 文件索引 | `harness-v2` 的英文与中文设计稿仍列出 `session-stores.test.ts` | 当前测试文件名是 `session-backends.test.ts` |
 
 这也是本教程分别引用源码和中英文文档、并明确“当前 CLI”与“通用 Harness”边界的原因。
 
@@ -1519,10 +1550,15 @@ pi --no-extensions
 - Agent 状态：`../packages/agent/src/agent.ts`
 - Agent 循环：`../packages/agent/src/agent-loop.ts`
 - Harness：`../packages/agent/src/harness/agent-harness.ts`
-- Harness JSONL 存储：`../packages/agent/src/harness/session/jsonl-storage.ts`
+- Harness 会话 repository：`../packages/agent/src/harness/session/repository.ts`
+- Harness JSONL/内存存储：`../packages/agent/src/harness/session/jsonl-store.ts`、`../packages/agent/src/harness/session/memory-store.ts`
 - 消息与停止原因类型：`../packages/ai/src/types.ts`
 - TUI 共享接口与渲染器：`../packages/tui/src/tui.ts`、`../packages/tui/src/TuiMainScreen.ts`、`../packages/tui/src/TuiAltScreen.ts`
+- TUI 受约束布局：`../packages/tui/src/layout.ts`、`../packages/tui/src/components/v-stack.ts`、`../packages/tui/src/components/h-stack.ts`、`../packages/tui/src/components/scroll-view.ts`
 - 二进制协议 schema、编解码与分帧：`../packages/protocol/src/schemas.ts`、`../packages/protocol/src/codec.ts`、`../packages/protocol/src/framing.ts`
+- 远程会话客户端：`../packages/client/src/client.ts`、`../packages/client/src/session-handle.ts`、`../packages/client/src/connection.ts`
+- 远程会话服务端：`../packages/server/src/server.ts`、`../packages/server/src/sessions.ts`、`../packages/server/src/transports/unix/listener.ts`
+- coding-agent 远程协调器：`../packages/coding-agent/src/client/remote-session.ts`
 - SQLite 初始迁移：`../packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql`
 
 ### 延伸阅读
