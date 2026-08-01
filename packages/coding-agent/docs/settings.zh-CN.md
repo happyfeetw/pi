@@ -65,6 +65,8 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `outputPad` | number | `1` | 用户消息、助手消息和推理内容的水平内边距（0 或 1） |
 | `autocompleteMaxVisible` | number | `5` | 自动补全下拉列表最多显示的条目数（3-20） |
 | `showHardwareCursor` | boolean | `false` | TUI 为输入法定位光标时，显示终端硬件光标 |
+| `uiMode` | string | `"regular"` | 交互式 UI 模式：`"regular"` 或实验性的 `"fullscreen"`。在 `/settings` 中修改后需重启才生效；`--ui-mode` 可覆盖单次运行的设置 |
+| `fullscreenScrollbar` | string | `"auto"` | 全屏对话记录滚动条：`"auto"` 在滚动时暂时显示，`"always"` 保留最右侧一列并持续显示，`"hidden"` 则隐藏；普通 UI 模式下无效 |
 
 在 VS Code 中，应加入 `--wait`，让 Pi 等待编辑器退出后再继续：
 

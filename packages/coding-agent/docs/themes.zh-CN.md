@@ -71,6 +71,7 @@ vim ~/.pi/agent/themes/my-theme.json
     "text": "",
     "thinkingText": "secondary",
     "selectedBg": "#2d2d30",
+    "scrollbarThumb": "#555566",
     "userMessageBg": "#2d2d30",
     "userMessageText": "",
     "customMessageBg": "#2d2d30",
@@ -140,13 +141,13 @@ vim ~/.pi/agent/themes/my-theme.json
 
 - `name` 必填，必须唯一，且不能包含 `/`。
 - `vars` 可选。可以在这里定义可复用颜色，再从 `colors` 中引用。
-- `colors` 必须定义全部 51 个必填 token。`thinkingMax` 可选，省略时回退到 `thinkingXhigh`。
+- `colors` 必须定义全部 51 个必填 token。`thinkingMax` 可选，省略时回退到 `thinkingXhigh`；`scrollbarThumb` 也可选，省略时回退到 `selectedBg`。
 
 `$schema` 字段用于启用编辑器自动补全和校验。
 
 ## 颜色 token
 
-每个主题都必须定义全部 51 个必填颜色 token。为了兼容已有主题，`thinkingMax` 是可选项；省略时使用 `thinkingXhigh`。
+每个主题都必须定义全部 51 个必填颜色 token。为了兼容已有主题，`thinkingMax` 和 `scrollbarThumb` 是可选项；省略时分别使用 `thinkingXhigh` 和 `selectedBg`。
 
 ### 核心 UI（11 种颜色）
 
@@ -164,11 +165,12 @@ vim ~/.pi/agent/themes/my-theme.json
 | `text` | 默认文字（通常为 `""`） |
 | `thinkingText` | 推理块文字 |
 
-### 背景与内容（11 种颜色）
+### 背景与内容（11 个必填、1 个可选）
 
 | Token | 用途 |
 |-------|---------|
 | `selectedBg` | 选中行背景 |
+| `scrollbarThumb` | 全屏滚动条滑块背景；可选，默认回退到 `selectedBg` |
 | `userMessageBg` | 用户消息背景 |
 | `userMessageText` | 用户消息文字 |
 | `customMessageBg` | 扩展消息背景 |

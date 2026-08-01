@@ -87,7 +87,7 @@ Setter 会立即更新 Harness 配置，包括轮次正在执行时。变更影�
 
 会话只包含已持久化条目。读取会话返回持久状态，不包括排队中的写入。
 
-`Session.buildContextEntries()` 返回用于构造模型上下文、且感知上下文压缩的条目序列。`Session.buildContext()` 先从完整活动分支派生运行时状态，再将这些上下文条目投影为 `AgentMessage[]`。自定义条目默认不进入模型上下文；应用可以向 `Session` 构造函数或 `buildContext()` 传入 `entryProjectors`，将指定自定义条目投影为消息。应用还可以传入可堆叠的 `entryTransforms`；它们在默认压缩转换后运行，用于在投影前筛选条目或调整顺序。
+`Session.buildContextEntries()` 返回用于构造模型上下文、且感知上下文压缩的条目序列。`Session.buildContext()` 先从完整活动分支派生运行时状态，再将这些上下文条目投影为 `AgentMessage[]`。自定义条目默认不进入模型上下文；应用可以通过 `createSessionRepository({ store, contextBuildOptions })` 或 `buildContext()` 传入 `entryProjectors`，将指定自定义条目投影为消息。应用还可以传入可堆叠的 `entryTransforms`；它们在默认压缩转换后运行，用于在投影前筛选条目或调整顺序。
 
 会话存储实现必须把叶节点变更持久化为 `leaf` 条目。`setLeafId()` 不能只是更新内存游标；它要追加持久条目，`targetId` 指向活动树叶节点，根节点则为 `null`。重新打开存储时，必须根据最新的叶节点相关持久条目重建当前叶节点。
 

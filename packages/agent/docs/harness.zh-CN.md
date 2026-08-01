@@ -1977,7 +1977,7 @@ type SessionForkOptions =
   /** New: the entire tree — all session entries, every branch, leaf preserved. */
   | { scope: "tree" };
 
-interface SessionRepo {
+interface SessionRepository {
   ...
   create(options: TCreateOptions): Promise<Session>;
   fork(source, options: SessionForkOptions & TCreateOptions): Promise<Session>;
@@ -1993,17 +1993,67 @@ interface SessionRepo {
 - 持久配置通过常规分支点查询从复制树中推导；`main` 位于分叉点（`scope: "branch"`）或源会话的 `main` 叶节点（`scope: "tree"`）。
 - **平台线程优先使用 ref。** 若平台线程要与频道共享同一事实来源，它应成为同一会话中的 ref（第 6 节），而不是分叉。只有确实需要**独立会话**时才分叉，例如子智能体、导出或克隆。线程究竟应成为 ref、分叉，还是以平台历史作为提示时上下文创建新会话，属于应用策略；三种方式都受支持。
 
-## 14. 存储后端
+## 14. 会话存储
 
-后端为单个会话实现追加、读取和 finder 查询，不了解操作、队列或恢复；除了索引列之外，Harness 条目载荷对其完全不透明。
+`Session` 是唯一表示已打开会话的对象。`SessionRepository` 借用由调用方持有的 `SessionStore`，打开 reader（读取器）并构造 `Session` 对象。最简单的内置选项是内存存储：
 
-所有后端遵循：
+```ts
+await using store = createInMemorySessionStore();
+const search = createScanningSessionSearch(store);
+const repository = createSessionRepository({ store, search });
+const session = await repository.create({});
+```
+
+文件系统持久化使用 `createJsonlSessionStore({ fs, sessionsRoot })`，并可组合使用同一个扫描搜索。省略 `search` 合法，但此时 `repository.search()` 不会返回结果。SQLite 支持由单独的 `createSqliteSessionStore()` 提供，并应针对同一规范数据库组合 `createSqliteSessionSearch(options)`。存储离开作用域前应先排空所有会话或 Harness 操作；repository 和 session 不负责释放存储。
+
+自定义存储需要实现 `SessionStore`：
+
+```ts
+interface SessionReader<TMetadata extends SessionMetadata = SessionMetadata> {
+  readonly metadata: TMetadata;
+  readHead(): Promise<SessionHead>;
+  readEntry(id: string): Promise<SessionTreeEntry | undefined>;
+  readEntries(options?: SessionEntryCursorOptions): Promise<readonly SessionTreeEntry[]>;
+  readPathToRootOrCompaction(
+    leafId: string | null,
+  ): Promise<readonly SessionTreeEntry[]>;
+}
+
+type SessionForkSelection =
+  | { kind: "all" }
+  | { kind: "before_user_message"; entryId: string }
+  | { kind: "through_entry"; entryId: string };
+
+interface SessionStore<
+  TMetadata extends SessionMetadata = SessionMetadata,
+  TCreateOptions extends SessionCreateOptions = SessionCreateOptions,
+  TListOptions = void,
+> extends AsyncDisposable {
+  create(options: TCreateOptions): Promise<SessionReader<TMetadata>>;
+  load(metadata: TMetadata): Promise<SessionReader<TMetadata>>;
+  list(options?: TListOptions): Promise<TMetadata[]>;
+  appendEntry(metadata: TMetadata, entry: SessionTreeEntry): Promise<void>;
+  delete(metadata: TMetadata): Promise<void>;
+  fork(
+    source: TMetadata,
+    options: TCreateOptions,
+    selection: SessionForkSelection,
+  ): Promise<SessionReader<TMetadata>>;
+}
+```
+
+`create()` 和 `load()` 返回携带规范元数据的 `SessionReader`，提供 head、单条记录、范围和活动分支路径读取。reader 的生命周期归存储所有。`appendEntry()` 接收完整条目，并必须保证追加顺序和条目 ID 唯一。`SessionRepository` 把公开分叉选项转换成 `SessionForkSelection`；`fork()` 在所属存储内部校验并执行选择，让后端可以使用原生复制，而不必由 repository 先把整段历史加载到内存。
+
+释放存储后，应拒绝新操作和 reader 调用，排空已经接受的写入，并释放自己拥有的资源。存储实现不了解 Harness 操作、队列或恢复。`Session.buildContext()` 只读取活动路径；完整历史则由 `getEntries()` 以及当前仍需完整加载的派生查询按需读取，例如会话统计、标签和名称。自定义实现应通过返回 `SessionStore` 的工厂导出，不要直接导出具体类。
+
+所有存储遵循：
 
 - 会话条目和 Harness 条目共享一个由 `seq` 表示的全序追加顺序。Harness 条目和叶记录携带 `ref`，会话条目不携带；会话条目的归属由父链推导。
 - 追加 Promise 完成时即持久化，之后才发事件。
 - 每个会话内的条目 ID 唯一，并在追加时强制校验。
-- 读取返回不可变快照，调用方无法修改存储状态。
-- 每个**会话**只允许一个写者，由服务层保证；SQLite 自身还会拒绝并发写者。限制针对会话，不是整个后端：一个 SQLite 数据库可承载多个会话并发写入，每个会话各由唯一活动 Harness 写入；JSONL 文件目录同理。
+- reader 方法返回不可变条目数组，调用方无法修改存储状态。
+- 非空活动叶没有指向规范条目时，`readHead()` 以 `invalid_session` 拒绝。
+- 每个**会话**只允许一个写者，由服务层保证；SQLite 自身还会拒绝并发写者。限制针对会话，不是整个存储：一个 SQLite 数据库可承载多个会话并发写入，每个会话各由唯一活动 Harness 写入；JSONL 文件目录同理。
 
 ### JSONL
 
@@ -2054,7 +2104,7 @@ CREATE INDEX idx_harness_ref_kind_seq ON harness_entries(session_id, ref, type, 
 
 ### 追加失败
 
-任一后端追加失败都会使 Harness 进入故障状态：实例停止，进行中的调用以 `faulted` 完成，日志保留为有效前缀。SQLite 失败事务完整回滚；JSONL 的部分行成为下次打开时修复的撕裂尾部。
+任一存储追加失败都会使 Harness 进入故障状态：实例停止，进行中的调用以 `faulted` 完成，日志保留为有效前缀。SQLite 失败事务完整回滚；JSONL 的部分行成为下次打开时修复的撕裂尾部。
 
 ## 15. 遥测
 
@@ -2291,10 +2341,10 @@ for (const r of sess.snapshot.refs) {
 5. `packages/agent/src/agent-loop.ts`：需要拆为步骤原语的单体循环。
 6. `packages/agent/src/agent.ts`：有状态包装器，负责队列、续接、中止和稳定化。
 7. `packages/agent/src/harness/agent-harness.ts`：本设计将替代的 Harness。
-8. `packages/agent/src/harness/types.ts`：条目联合、存储契约和事件/钩子类型。
+8. `packages/agent/src/harness/types.ts`：条目联合、会话存储契约和事件/钩子类型。
 9. `packages/agent/src/harness/session/session.ts`：Session、上下文构建和条目创建。
-10. `packages/agent/src/harness/session/jsonl-storage.ts`：JSONL v3 格式与重载。
-11. `packages/agent/src/harness/session/memory-storage.ts`：内存等价实现。
+10. `packages/agent/src/harness/session/jsonl-store.ts`：JSONL 会话存储与 v3 文档编解码器。
+11. `packages/agent/src/harness/session/memory-store.ts`：内存会话存储。
 12. `packages/agent/src/harness/messages.ts`：defaultConvertToLlm 和消息辅助函数。
 12a. `packages/ai/src/utils/transform-messages.ts`：孤立工具调用修复机制，也是第 5、13 节所述相邻性保障的最后一道防线。
 13. `packages/agent/src/harness/compaction/compaction.ts`：准备、拆分轮次生成和重试。
@@ -2308,7 +2358,7 @@ SQLite 后端：
 18. `packages/storage/sqlite-node/src/sqlite/storage/branch-entries.ts`：活动分支物化。
 19. `packages/storage/sqlite-node/src/sqlite/storage/session-materialized.ts`：统计、标签和配置投影。
 20. `packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql` 与 `migrations.ts`：结构和迁移机制。
-21. `packages/storage/sqlite-node/src/sqlite/repo.ts`：创建、打开和分叉。
+21. `packages/storage/sqlite-node/src/sqlite/session-store.ts`：创建、打开和分叉。
 
 行为测试（兼容要求）：
 
@@ -2316,5 +2366,5 @@ SQLite 后端：
 23. `packages/agent/test/agent.test.ts`
 24. `packages/agent/test/harness/agent-harness.test.ts`
 25. `packages/agent/test/harness/session.test.ts`
-26. `packages/agent/test/harness/storage.test.ts`
+26. `packages/agent/test/harness/session-stores.test.ts`
 27. `packages/agent/test/harness/sqlite-migrations.test.ts`
