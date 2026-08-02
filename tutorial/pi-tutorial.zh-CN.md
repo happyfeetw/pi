@@ -1,17 +1,18 @@
 # Pi 从入门到二次开发：基于当前源码的完整教程
 
-<!-- tutorial-version: 1.2.0 -->
+<!-- tutorial-version: 1.3.0 -->
 
 > 本教程面向希望使用、扩展或嵌入 Pi 的中文开发者。内容以当前仓库源码为准，配合仓库中的中英文文档进行解释，而不是只复述产品介绍。
 >
-> 教程版本：`v1.2.0`
+> 教程版本：`v1.3.0`
 >
-> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0（含 `[Unreleased]` 变更），上游提交 `4488ad55c18f`，2026-08-01。
+> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0（含 `[Unreleased]` 变更），上游提交 `aa0ec808b970`，2026-08-02。
 
 ## 修订记录
 
 | 版本 | 日期 | 源码基线 | 修订说明 | 对应课件 |
 |---|---|---|---|---|
+| `v1.3.0` | 2026-08-02 | `aa0ec808b970` | 新增 Harness 会话的有界分支查询机制，说明查询边界、过滤、顺序与数量限制；补充 SQLite `branch_tips` 与可校验、可修复的派生分支缓存。 | [pi-course-v1.3.0.zh-CN.pptx](pi-course-v1.3.0.zh-CN.pptx) |
 | `v1.2.0` | 2026-08-01 | `4488ad55c18f` | 新增全屏 TUI 固定停靠区、布局与滚动条语义；补充 `pi-client`、新 `PiServer`、coding-agent `RemoteSession` 的远程会话链路；把 Harness 持久化模型更新为调用方持有的 `SessionStore`、`SessionRepository` 与可组合搜索。 | [pi-course-v1.2.0.zh-CN.pptx](pi-course-v1.2.0.zh-CN.pptx) |
 | `v1.1.0` | 2026-07-31 | `74caa2649f10` | 新增主屏幕/备用屏幕 TUI、Markdown 显示转换器、AgentHarness 关闭生命周期和实验性 `pi-protocol` 的架构边界；补充缺少 `finish_reason` 的提供商兼容语义，并继续明确 Harness v2 属于目标设计。 | [pi-course-v1.1.0.zh-CN.pptx](pi-course-v1.1.0.zh-CN.pptx) |
 | `v1.0.1` | 2026-07-30 | `bb226f9c1f38` | 区分规范化与原始停止原因，补充资源来源契约、嵌套 worktree 上下文去重边界和 TypeBox 1.3 迁移提示，并明确 Harness v2 仍是待实现设计稿。 | [pi-course-v1.0.1.zh-CN.pptx](pi-course-v1.0.1.zh-CN.pptx) |
@@ -45,7 +46,7 @@ Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 7. 使用 SDK 或 RPC 把 Pi 嵌入自己的应用。
 8. 在主屏幕与备用屏幕 TUI 之间做选择，并编写只影响显示的 Markdown 转换器。
 9. 区分现行 RPC 与 `pi-protocol`、`PiClient`、`PiServer` 远程会话链路的职责边界。
-10. 理解 Harness 的 `SessionStore` 所有权、repository 与搜索组合方式。
+10. 理解 Harness 的 `SessionStore` 所有权、repository、分支查询与搜索组合方式。
 11. 正确认识项目信任与系统隔离的边界。
 
 ## 2. Pi 是什么
@@ -865,6 +866,12 @@ erDiagram
         int entry_seq
     }
 
+    BRANCH_TIPS {
+        string session_id PK, FK
+        string tip_id PK, FK
+        string branch_id UK
+    }
+
     SESSION_MATERIALIZED {
         string session_id PK, FK
         json payload
@@ -880,12 +887,15 @@ erDiagram
     SESSIONS ||--o{ SESSION_ENTRIES : contains
     SESSIONS ||--|| SESSION_SEQUENCES : allocates
     SESSIONS ||--o{ BRANCH_ENTRIES : indexes
+    SESSIONS ||--o{ BRANCH_TIPS : indexes
     SESSION_ENTRIES ||--o{ BRANCH_ENTRIES : included_in
+    SESSION_ENTRIES ||--o{ BRANCH_TIPS : points_to_tip
+    BRANCH_TIPS ||--|{ BRANCH_ENTRIES : identifies_path
     SESSIONS ||--o| SESSION_MATERIALIZED : caches
     SESSION_ENTRIES ||--o{ ENTRY_MATERIALIZED : materializes
 ```
 
-迁移脚本当前主要通过主键和索引表达关系，没有声明 SQL `FOREIGN KEY` 约束；图中的外键表示代码层面的逻辑引用。`session_entries` 还声明了 `UNIQUE(session_id, entry_seq)`，因此 `entry_seq` 只在会话内唯一，不是全表唯一。
+迁移脚本当前主要通过主键和索引表达关系，没有声明 SQL `FOREIGN KEY` 约束；图中的外键表示代码层面的逻辑引用。`session_entries` 还声明了 `UNIQUE(session_id, entry_seq)`，因此 `entry_seq` 只在会话内唯一，不是全表唯一。`002_branch_tips.sql` 新增的 `branch_tips` 把一个末端条目映射到一条缓存分支，并要求同一会话中的 `branch_id` 唯一。
 
 `createSqliteSessionSearch()` 会针对同一规范数据库按需创建 FTS5（全文搜索）虚拟表和同步 trigger（触发器）。搜索与持久化由两个可组合对象负责：`SessionStore` 管会话数据和资源生命周期，`SessionSearch` 只负责查询。
 
@@ -908,7 +918,37 @@ erDiagram
 
 当前所有权边界是：store 创建或加载 `SessionReader`，repository 把 reader 包装成唯一的已打开 `Session` 对象；repository 和 session 都不会替调用方释放 store。内存和 JSONL 存储按会话键串行化操作，SQLite 存储也确保同一数据库上的会话操作顺序一致，避免追加、读取、分叉和释放互相穿插破坏线性顺序。
 
-### 11.2 当前 `AgentHarness.shutdown()` 的生命周期
+### 11.2 有界分支查询与 SQLite 派生缓存
+
+Harness 的 `Session` 现在可以从活动叶节点或指定条目沿 `parentId` 查询一条分支：
+
+```typescript
+const latestNote = await session.findEntryOnBranch({
+  type: "custom",
+  customType: "note",
+});
+
+const recentMessages = await session.findEntriesOnBranch({
+  start: await session.getLeafId(),
+  stopAtType: "compaction",
+  type: "message",
+  order: "newestFirst",
+  limit: 20,
+});
+```
+
+查询语义需要分清四步：
+
+1. `start` 省略时从当前活动叶节点开始；显式传入 `null` 返回空数组。
+2. `stopAtType` 和 `stopAtId` 先确定包含停止条目的遍历边界。
+3. `type` 与 `customType` 再过滤边界内的结果；停止条目不一定会通过过滤。
+4. `order` 默认 `newestFirst`，`limit` 在过滤后应用且必须是正整数；`findEntryOnBranch()` 等价于只取第一项。
+
+这些 API 查询的是分支路径，不是整个会话的追加顺序，也不会改变活动叶节点。它们适合读取某类扩展状态、最近一次配置变化或一个压缩边界内的消息；跨会话的全文检索仍由独立的 `SessionSearch` 负责。
+
+SQLite 实现用 `branch_entries` 保存根到末端的派生路径，用 `branch_tips` 记录末端与缓存分支的对应关系。规范事实仍是 `session_entries.parent_id`：读取时会校验缓存的连续性与目标末端；缓存缺失或过期时，可在 savepoint（保存点）内从父链重建。这个设计让有界查询可以走缓存，但不能把缓存表误当成会话树的权威来源。
+
+### 11.3 当前 `AgentHarness.shutdown()` 的生命周期
 
 当前 `AgentHarness` 提供幂等的 `shutdown()`，用于永久关闭这个 Harness 实例。调用后它会：
 
@@ -1507,10 +1547,11 @@ pi --no-extensions
 10. `registerMarkdownTransformer()` 只改 TUI 显示，不改会话或模型上下文。
 11. `pi-protocol` 已由实验性的 `PiClient` 和 `PiServer` 使用，但它们尚未替换现行 JSONL RPC 或旧 server CLI。
 12. Harness 的持久化由调用方持有 `SessionStore`；`SessionRepository` 负责构造 `Session` 并可组合独立搜索实现。
-13. `AgentHarness.shutdown()` 会永久关闭实例，不能用 `waitForIdle()` 或 Harness v2 的未来 `close()` 代替解释。
-14. 项目信任不是沙箱。
-15. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
-16. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
+13. `findEntriesOnBranch()` 从指定条目沿父链做有界查询；SQLite 分支表是可校验、可重建的派生缓存，不是规范事实。
+14. `AgentHarness.shutdown()` 会永久关闭实例，不能用 `waitForIdle()` 或 Harness v2 的未来 `close()` 代替解释。
+15. 项目信任不是沙箱。
+16. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
+17. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
 
 ## 21. 中英文文档与当前源码的已知漂移
 
@@ -1550,16 +1591,20 @@ pi --no-extensions
 - Agent 状态：`../packages/agent/src/agent.ts`
 - Agent 循环：`../packages/agent/src/agent-loop.ts`
 - Harness：`../packages/agent/src/harness/agent-harness.ts`
+- Harness 会话查询类型：`../packages/agent/src/harness/types.ts`
 - Harness 会话 repository：`../packages/agent/src/harness/session/repository.ts`
+- Harness 数组分支读取器：`../packages/agent/src/harness/session/array-session-reader.ts`
 - Harness JSONL/内存存储：`../packages/agent/src/harness/session/jsonl-store.ts`、`../packages/agent/src/harness/session/memory-store.ts`
 - 消息与停止原因类型：`../packages/ai/src/types.ts`
-- TUI 共享接口与渲染器：`../packages/tui/src/tui.ts`、`../packages/tui/src/TuiMainScreen.ts`、`../packages/tui/src/TuiAltScreen.ts`
+- TUI 共享接口与渲染器：`../packages/tui/src/tui.ts`、`../packages/tui/src/tui-main-screen.ts`、`../packages/tui/src/tui-alt-screen.ts`
 - TUI 受约束布局：`../packages/tui/src/layout.ts`、`../packages/tui/src/components/v-stack.ts`、`../packages/tui/src/components/h-stack.ts`、`../packages/tui/src/components/scroll-view.ts`
 - 二进制协议 schema、编解码与分帧：`../packages/protocol/src/schemas.ts`、`../packages/protocol/src/codec.ts`、`../packages/protocol/src/framing.ts`
 - 远程会话客户端：`../packages/client/src/client.ts`、`../packages/client/src/session-handle.ts`、`../packages/client/src/connection.ts`
 - 远程会话服务端：`../packages/server/src/server.ts`、`../packages/server/src/sessions.ts`、`../packages/server/src/transports/unix/listener.ts`
 - coding-agent 远程协调器：`../packages/coding-agent/src/client/remote-session.ts`
 - SQLite 初始迁移：`../packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql`
+- SQLite 分支末端迁移：`../packages/storage/sqlite-node/src/sqlite/migrations/002_branch_tips.sql`
+- SQLite 分支缓存：`../packages/storage/sqlite-node/src/sqlite/storage/branch-cache.ts`
 
 ### 延伸阅读
 
