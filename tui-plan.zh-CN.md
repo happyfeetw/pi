@@ -821,7 +821,7 @@ if (hadActiveStatusIndicator && !this.options.alt && this.ui.getClearOnShrink())
 可能修改：
 
 - `packages/tui/src/tui.ts`
-- `packages/tui/src/TuiAltScreen.ts`
+- `packages/tui/src/tui-alt-screen.ts`
 - `packages/tui/src/index.ts`
 - `packages/tui/src/keybindings.ts`，仅在需要新增可配置动作时；
 - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
