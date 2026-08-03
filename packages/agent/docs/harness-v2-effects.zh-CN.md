@@ -1,4 +1,6 @@
-# 持久化 AgentHarness 设计
+# 持久化 AgentHarness 设计（effects 方案）
+
+> **方案说明。** 本文与 `harness-v2-generator.zh-CN.md` 是针对同一目标的两份候选设计。二者的第一、二部分在实质上相同，区别在第三部分：generator 方案把控制流反转为同步状态机；本文保留直线式 async 过程，并通过受门控的 effect（副作用）边界获得确定性单步执行能力（第 15 节）。请把两者放在一起评估；最终只会实现其中一个。
 
 > **兼容策略。** 旧版 coding-agent v3 JSONL 会话必须能够打开，并恢复为空闲状态。这是唯一的向后兼容要求。`packages/agent/src/harness` 和 `packages/storage/sqlite-node` 中的其他格式与 API（及其对应测试）都允许破坏性变更。除此之外，我们不会编写迁移、模式版本管理或转换路径。
 
@@ -26,6 +28,7 @@ Harness 针对一个会话执行运行。会话保存四类状态（第 2 节）
 - **Lane（执行通道）。** 一个会话可以承载一个或多个 lane。Lane 是会话树中一个具名位置。每个 lane 同时最多运行一个操作，多个 lane 之间可以并行。一次运行及其排队消息归属于接受它们的 lane。例如，一个 Slack 频道对应一个会话，每条线程对应一个 lane。交互式 Pi 只使用一个 lane，界面中不会暴露这个概念。扩展可以使用完整的 Harness API，包括 lane。例如，子智能体工具可以在父会话的第二个 lane 上运行。
 - **不出现半成品结果。** 任何操作——运行、压缩或导航——若在中途崩溃，最终只会留下两种状态之一：操作尚未发生，或者恢复流程能够把它补完。外部永远观察不到介于两者之间的状态。
 - **Harness API。** 事件用于观察执行，不能改变执行；钩子用于拦截执行，并能改变上下文、请求、工具和运行边界。扩展建立在事件和钩子之上。
+- **确定性单步执行。** 每个 effect——持久写入、提供商请求、工具执行、钩子和计时器——都经过一个注入的边界。在 `drive: "manual"` 模式下，Harness 会停在每个 effect 之前，由测试逐次驱动：可以停在任意边界、注入输入，或关闭后重新打开来模拟崩溃。生产与测试运行的是同一套过程；drive 模式只控制边界（第 15 节）。
 - **可观测性。** 全部执行过程都可以插桩用于日志和链路追踪，一直深入到提供商请求与响应内部。该通道与钩子系统分离。
 - **UI 模型。** 客户端先取得一份原子快照，再接收实时事件流。事件不重放；重新连接意味着获取一份新快照。
 - **单写者。** 同一时刻只有一个 Harness 写入某个会话，由服务层保证。会话的所有 lane 都位于这个 Harness 中。恢复时若遇到单写者不可能产生的状态，则视为数据损坏。
@@ -78,7 +81,7 @@ Lane 是主动的。它拥有自己的叶节点、操作日志（最多一个未
 
 Lane 是树中的一个具名位置，以及在该位置上串行执行的工作。最接近的现有概念，是在独立工作树中检出的 Git 分支：名称附着在某个位置，会随着新工作向前推进，也可以移动到任意条目而不重写历史，并且同一分支不会在两个工作树中重复检出。与 Git 直觉不同的一点是，导航可以把 lane 移到任意条目，而不只是向前移动。
 
-每个会话都有 `main` lane。`main` 不能删除。应用可以用名称和锚点条目创建其他 lane。Lane 名称就是应用键，例如 Slack 线程 ID 或邮件线程 ID。UI 不需要抽象地列出 lane；平台自身的线程列表已经承担了这个角色。
+每个会话都有 `main` lane。应用可以用名称和锚点条目创建其他 lane。Lane 名称是永久的应用键，例如 Slack 线程 ID 或邮件线程 ID。UI 不需要抽象地列出 lane；平台自身的线程列表已经承担了这个角色。
 
 Lane 拥有：
 
@@ -90,7 +93,8 @@ Lane 拥有：
 规则：
 
 - 多个 lane 并行运行操作。Harness 仍然是单写者；不同 lane 的记录和条目会在共享序号中交错。
-- 创建 lane 不复制任何内容。删除 lane 只删除名称、队列和操作日志，绝不删除条目。
+- 创建 lane 不复制任何内容。Lane 不能删除或重命名。
+- 同一 lane 上依赖状态的变更通过该 lane 的 mutation line（变更串行线）线性化：校验、至多一次持久写入和内存更新必须在下一次变更开始前完成（第 15 节）。提供商、工具、钩子和重试工作绝不占用 mutation line。
 - 两个 lane 指向同一叶节点时，会在各自下一次追加时分叉。树本身即可处理，不需要协调。
 - 未完成操作的 lane 会独立于同级 lane 恢复为挂起状态。挂起原因可能是崩溃，也可能是提供商延迟请求（第 1 节）。
 
@@ -129,7 +133,7 @@ Lane 拥有：
 2. 消费排队的引导消息。
 3. 如果下一次请求放不进上下文，则执行压缩。
 
-包含工具调用的步骤一定会强制进入下一步骤，让模型看到工具结果。只有工具续接和引导消息都处理完之后，才会消费后续消息。检查点发现没有任何待处理内容时，运行结束。
+包含工具调用的步骤会强制进入下一步骤，让模型看到工具结果；但有一个例外：如果一个批次的每个最终工具结果都持久化了 `terminate: true`，就会抑制自动工具续接，不过 steer 或 follow-up 输入仍可启动下一步骤。只有工具续接和引导消息都处理完之后，才会消费后续消息。检查点发现没有任何待处理内容时，运行结束。
 
 ### 只在末尾追加的上下文
 
@@ -154,7 +158,7 @@ stateDiagram-v2
 
 - 状态按 lane 维护。唯一例外是存储写入失败，它会使整个 Harness 进入故障状态。故障 Harness 会停止全部效果并拒绝所有调用；修复原因后重新打开，会按记录恢复每个 lane。
 - **Suspended（挂起）**表示：操作尚未结束，但当前不执行任何工作。崩溃后恢复时会进入该状态，持久化延迟句柄时也会主动进入。`resume()` 继续操作；`abort()` 无需进一步执行即可关闭操作。
-- **Abort（中止）**会持久记录取消，向运行中的副作用发信号，然后返回。对账在后台完成：未解决的工具调用获得合成结果，转录获得一条结束助手消息。
+- **Abort（中止）**会持久记录取消，向运行中的副作用发信号，然后返回。随后执行对账：未解决的工具调用获得合成结果，转录获得一条结束助手消息。自动 drive 在后台运行对账；手动 drive 则让它停在下一个 action（动作）之前。
 
 ### 恢复执行
 
@@ -162,7 +166,7 @@ stateDiagram-v2
 
 # 第二部分——执行如何记录
 
-第二部分与具体后端无关，定义 lane 要写哪些记录、何时写入，以及恢复流程如何读回。
+第二部分与具体后端无关，定义 lane 要写哪些记录、何时写入，以及恢复流程如何读回。第三部分再把这些概念映射到 API 和存储。
 
 ## 5. 记录
 
@@ -204,12 +208,19 @@ interface OperationStarted extends RecordBase {
   intent:
     | {
         kind: "run";
-        /** Prompt plus before_run injections. Full payloads, provisioned ids. */
+        /** Normalized caller input after skill/template expansion, before
+            before_run. Kept for SuspendedOperation and before_resume. */
+        originalPrompt: AgentMessage[];
+        /** Captured nextRun items, then the prompt, then before_run
+            injections. Full payloads, provisioned ids. Capture happens in
+            the acceptance mutation (section 15): items present when it runs
+            belong to this run; later items belong to the next. */
         initialMessages: ProvisionedEntry[];
         /** Present only when a hook overrode the system prompt; fixed for the
             whole run. Absent: the systemPrompt callback runs per request. */
         systemPromptOverride?: string;
-        /** Opaque per-extension state, returned to before_resume. */
+        /** Opaque state keyed by stable hook registration id. Each
+            before_resume handler receives only the value under its id. */
         resumeData?: Record<string, JsonValue>;
       }
     | {
@@ -219,7 +230,7 @@ interface OperationStarted extends RecordBase {
       }
     | {
         kind: "navigation";
-        targetId: string;               // destination entry; null = root
+        targetId: string | null;        // destination entry; null = root
         summarize: boolean;
         customInstructions?: string;
         label?: string;                 // global fact, written at completion
@@ -258,6 +269,10 @@ interface TaskAttempt extends RecordBase {
   runId: string;
   task: "step" | "compaction" | "branch_summary";
   attempt: number;                     // 1-based within this task
+  /** Required exactly for compaction tasks. Persists why the summary is
+      being generated so resume re-enters the same structural work without
+      re-deriving context pressure. */
+  compactionReason?: "manual" | "threshold" | "overflow";
 }
 // The model of a resumed request is not read from records: the lane's
 // effective model is derived from its path, and a deferred handle's model
@@ -290,6 +305,15 @@ interface QueueEnqueued extends RecordBase {
   target: ProvisionedEntry;
 }
 
+// Durable retraction of a pending queue item, before consumption. Without
+// this record a crash would resurrect the item: recovery treats a
+// queue_enqueued without its entry as pending.
+interface QueueCancelled extends RecordBase {
+  type: "queue_cancelled";
+  runId?: string;                      // matches the queue_enqueued it kills
+  entryId: string;                     // the enqueued target's provisioned id
+}
+
 // Deferred-write acceptance: an entry or configuration change requested
 // while a step was in flight. Applied at the next checkpoint.
 interface WriteDeferred extends RecordBase {
@@ -297,9 +321,17 @@ interface WriteDeferred extends RecordBase {
   runId: string;
   target: ProvisionedEntry;
 }
+
+type LaneRecord = OperationStarted | AbortRequested | OperationFinished
+  | TaskAttempt | ToolStarted | QueueEnqueued | QueueCancelled | WriteDeferred;
+
+type NewRecord<T extends LaneRecord = LaneRecord> =
+  T extends LaneRecord ? Omit<T, "seq" | "timestamp"> : never;
 ```
 
 被阻止或无效的工具调用不会写入 `tool_started`。外部副作用尚未开始，因此无需意图记录：阻止决定会以 `isError: true` 的工具结果条目持久化，内容中包含阻止原因。若在该条目写入前崩溃，丢失的只是这次判断；恢复时，由于既没有 `tool_started` 也没有结果，会再次运行 `before_tool` 并重新判断。
+
+工具步骤无需单独的结果记录。工具结果条目就是完整的持久结果，其中也包含批次控制决定：工具结果条目会持久化 `terminate`（第 12 节）。如果工具执行后、结果条目写入前崩溃，则遵循第 6 节的重放策略；重新完成结果时会再次运行 `after_tool`，这正是第 1 节非目标明确允许的行为。
 
 ### 有效性
 
@@ -308,6 +340,9 @@ interface WriteDeferred extends RecordBase {
 - 同时存在多个未结束操作；
 - 记录引用不存在的操作，或出现在该操作结束之后；
 - 同一任务内的尝试编号不连续；
+- 压缩任务尝试缺少 `compactionReason`，或者其他任务类型却带有该字段；
+- 某次运行已经写入 `abort_requested` 后，又出现该运行的 steer 或 follow-up `queue_enqueued`；
+- `queue_cancelled` 指向没有对应 `queue_enqueued` 的 ID，或目标条目已经存在；
 - 两条 `tool_started` 记录使用相同的调用标识；
 - 已存在的预分配 ID 对应不同内容。
 
@@ -318,6 +353,7 @@ interface WriteDeferred extends RecordBase {
 ```text
 E   entry appended to the tree (chained to the lane's leaf)
 R   record appended to the lane's operation log
+L   lane pointer move
 G   global fact written
 H   hook (awaited; hooks are Part I concepts, their API is Part III)
 X   crash site
@@ -352,7 +388,15 @@ R   task_attempt                      attempt 2 — durable count
 E   assistant message
 ```
 
-若在退避期间崩溃，恢复时会看到已使用两次尝试，`resume()` 从第 3 次开始。计数永远不会清零。尝试耗尽时，先追加包含错误的助手消息，再写入结果为 `failed` 的 `operation_finished`。
+若在退避期间崩溃，恢复时会看到已使用两次尝试，`resume()` 从第 3 次开始。计数永远不会清零。低于上限的可重试错误不会追加为条目。尝试耗尽或遇到不可重试的终态错误时，先追加包含错误的助手消息，再写入结果为 `failed` 的 `operation_finished`：
+
+```text
+E   assistant message                 stop reason error; the failure is durable
+X   crash                             operation still open
+R   operation_finished                recovery writes failed — never completed
+```
+
+错误条目是终态失败标记。恢复流程发现它后，会排空已接受的写入和排队输入；除非消费 steer 或 follow-up 输入后启动了新工作，否则会以 failed 关闭运行（第 7 节）。如果某次运行最新的自有消息是任务生成的错误，恢复流程绝不能把该运行判为 completed。
 
 ### 工具运行期间加入引导消息
 
@@ -367,6 +411,31 @@ R   task_attempt                      next request sees the steering message
 ```
 
 在 `queue_enqueued` 前崩溃，表示 steer 从未发生，调用方 Promise 也没有完成。在其后崩溃，恢复流程会找到尚无对应条目的记录，并在检查点原本应该追加的位置完成写入。
+
+排队项在被消费前可以持久撤回：
+
+```text
+R   queue_enqueued                    steer, full payload, provisioned id
+    cancelQueued(entryId)             caller resolves here
+R   queue_cancelled                   the entry will never be appended
+```
+
+若崩溃发生在两条记录之间，该项仍待处理，取消 Promise 也尚未完成。取消与消费都是 lane mutation line 上的作业，因此只可能出现 `[cancel, consume]` 与 `[consume, cancel]` 两种历史（第 15 节）。
+
+### 结束边界上的输入
+
+同一 lane 的决定只有一个顺序：lane mutation line（第 15 节）。最终待处理工作检查与终态追加属于同一个 `tryFinishRun` 变更，因此并发 steer 只有两种历史：
+
+```text
+steer first                         finish first
+R   queue_enqueued                  R   operation_finished
+    tryFinishRun → continue             steer() → no_active_run
+E   user message
+... run continues
+R   operation_finished
+```
+
+延迟写入与 abort 也采用相同排序。finish 前接受的延迟写入必须先应用，运行才能关闭；finish 后接受的写入会看到空闲 lane，并直接追加。finish 前的 `abort_requested` 选择中止对账；finish 后调用 abort 返回 `no_active_operation`。不存在第三种历史，这就是完整机制。
 
 ### 步骤中途的延迟写入
 
@@ -434,16 +503,28 @@ R   task_attempt                      task step; run continues on compacted cont
 
 ```text
     navigateTree(target, { summarize: true, label: "before-refactor" })
-R   operation_started                 kind navigation; target, provisioned summary id
+R   operation_started                 kind navigation; target, provisioned summary id, label
 H   before_navigation                 may decline or supply the summary
 R   task_attempt                      task branch_summary — skipped if hook supplied
-E   branch summary entry              chained to the target
-G   label                             from the intent
-R   operation_finished                completed; the lane's leaf moves here,
-                                      atomically with this record
+    summary text generated            in memory only
+L   lane move → target                one storage write; the commit point
+E   branch summary entry              appends chain to the lane's leaf — now the target,
+                                      so the summary lands on the target branch
+G   label                             from the intent; latest-wins, idempotent
+R   operation_finished                completed
 ```
 
-叶节点移动和 `operation_finished` 在一次原子写入中完成。若此前崩溃，lane 仍位于旧位置，恢复流程会完成导航；若此后崩溃，导航已经完成。不会出现移动一半的状态。
+先提交移动，后续每次写入都从持久状态继续串接。整个设计不存在多对象原子写入。接受阶段会拒绝 `target === sourceLeafId`，因此“移动是否已经发生”始终可以判断：当且仅当 lane 的叶节点等于 `intent.targetId` 时，移动已经提交。各崩溃位置如下：
+
+| 崩溃发生在 | 恢复时看到 | 处理动作 |
+|---|---|---|
+| `operation_started` 之后 | 叶节点仍在 `sourceLeafId` | 重跑钩子或摘要任务，然后移动 |
+| 摘要生成之后 | 摘要文本没有任何持久痕迹 | 在同一尝试上限内重新生成 |
+| lane 移动之后 | 叶节点位于 `intent.targetId` | 若 `summaryEntryId` 尚不存在，则追加摘要 |
+| 摘要条目之后 | 条目已存在 | 设置标签并结束 |
+| 标签之后 | 事实已设置（幂等） | 结束 |
+
+从移动到 `operation_finished` 之间，读取方会看到 lane 已位于目标位置，但导航操作仍未结束；这是可恢复状态，不是无效状态。由于每个 lane 本来就只允许一个操作，此时该 lane 不会运行其他工作。
 
 ### 延迟提供商请求
 
@@ -460,9 +541,13 @@ E   assistant message                 the real result
     run continues normally
 ```
 
-在存储中，挂起 lane 与崩溃 lane 无法区分：都有一个未结束操作，最新条目都是尚无后继的延迟助手消息。恢复时会把它列为挂起；`resume()` 负责兑换句柄。兑换本身是无副作用的读取，不写记录：结果仍在处理中时，lane 再次挂起（轮询频率由应用决定）；取回期间崩溃也不会留下待补偿的副作用。
+在存储中，挂起 lane 与崩溃 lane 无法区分：都有一个未结束操作，最新条目都是尚无后继的延迟助手消息。恢复时会把它列为挂起；`resume()` 检查句柄。兑换不写意图记录：它没有启动新的模型工作，而已经提交的后继条目会阻止再次取回。
 
-若兑换返回终态错误——过期、未知或已消费——则原尝试失败。任务随后用新的 `task_attempt` 记录开始一次新尝试；持久上限约束的是任务尝试次数。与其他失败尝试一样，只有重试上限耗尽时才追加错误助手消息，再写入结果为 `failed` 的 `operation_finished`。
+每次 `resume()` 只执行一次 fetch。结果有三类：
+
+- **pending**——提供商再次返回停止原因 `deferred`。不写入任何内容，lane 再次挂起；轮询频率由应用决定。
+- **ready**——返回普通助手消息。追加为后继后，运行正常继续。
+- **terminal**——提供商返回停止原因 `error`（过期、未知或已消费），或者 fetch 自身 reject；Harness 会把 reject 转成同样的错误消息形式。消息持久化后，运行以 failed 结束。兑换失败绝不会自动发起替代请求；已经为本次运行接受的 steer 或 follow-up 输入仍可启动后续步骤。
 
 对挂起 lane 调用 `abort()` 时，会写 `abort_requested`，尽力取消提供商句柄，然后完成正常对账，并写入结果为 `aborted` 的 `operation_finished`。延迟消息仍保留在转录中。
 
@@ -474,7 +559,7 @@ E   assistant message                 the real result
 
 打开一个会话时，会分别还原每个 lane。还原只读取数据，绝不追加内容或启动副作用。
 
-每个 lane 只回答一个问题：操作日志中是否存在没有匹配 `operation_finished` 的 `operation_started`？若没有，lane 为空闲，只剩待处理的 next-run 队列项。Next-run 消息可以随时入队，但只有运行类型的操作被接受时才会消费；压缩和导航不会消费它们。因此，待处理项就是该 lane 最近一次运行类型 `operation_started` 之后、且预分配条目尚不存在的 `queue_enqueued`；更早的记录不可能仍然待处理。若存在未结束操作，lane 会恢复为挂起，其状态只需两次有界读取即可归并：
+每个 lane 只回答一个问题：操作日志中是否存在没有匹配 `operation_finished` 的 `operation_started`？若没有，lane 为空闲，只剩待处理的 next-run 队列项。Next-run 消息可以随时入队，但只有运行类型的操作被接受时才会消费；压缩和导航不会消费它们。因此，待处理项就是该 lane 最近一次运行类型 `operation_started` 之后、预分配条目尚不存在且没有被 `queue_cancelled` 撤回的 `queue_enqueued`；更早的记录不可能仍然待处理。运行已经捕获的项会列在其意图的 `initialMessages` 中，因此“已捕获但尚未追加”的项由该运行的恢复流程补完，绝不会再提供给下一次运行。若存在未结束操作，lane 会恢复为挂起，其状态只需两次有界读取即可归并：
 
 1. **该 lane 自 `operation_started` 以来的记录。** 上一个操作结束之前的历史完全无关。
 2. **该 lane 自己的条目。** 从叶节点沿父链回溯到操作锚点 `sourceLeafId`；这些正是该操作追加的条目。
@@ -487,9 +572,9 @@ E   assistant message                 the real result
 
 - **正在中止**——存在 `abort_requested`；
 - **已使用尝试次数**——位于该 lane 最新自有条目之后的 `task_attempt` 记录；一个条目落盘就结束当前任务，之前的尝试都属于已完成工作；
-- **工具批次**——最新一条带工具调用的助手条目，并逐项匹配 `tool_started` 记录和结果条目（第 6 节崩溃位置表）；
+- **工具批次**——最新一条带工具调用的助手条目，并逐项匹配 `tool_started` 记录和结果条目（第 6 节崩溃位置表）。助手停止原因会保留：`length` 表示批次被截断，恢复时绝不执行。结果条目持久化的 `terminate` 值决定已完成批次是否强制进入下一步骤；
 - **延迟句柄**——最新自有条目是没有后继的延迟助手消息；
-- **待处理队列项**——预分配条目尚不存在的 `queue_enqueued`；
+- **待处理队列项**——预分配条目尚不存在的 `queue_enqueued`，但排除被 `queue_cancelled` 撤回的项，以及被本次运行 `abort_requested` 杀死的 steer/follow-up 项；
 - **待处理写入**——预分配条目尚不存在的 `write_deferred`；
 - **缺失初始消息**——运行意图中预分配 ID 尚无对应条目；
 - **结构操作目标**——对压缩和导航而言，预分配结果条目是否存在。
@@ -504,7 +589,8 @@ E   assistant message                 the real result
 - 正在中止 → 对账：写入合成工具结果、结束助手消息和结果为 `aborted` 的 `operation_finished`；
 - 未解决工具批次 → 逐个调用跳过、重放或合成（第 6 节）；
 - 延迟句柄 → 兑换（第 6 节）；
-- 未完成任务 → 若尚未达到上限则开始下一次尝试，否则令操作失败；
+- 终态失败——最新自有消息是任务生成的助手错误（放弃条目、不可重试的请求错误或失败的兑换，而不是任意延迟写入消息）→ 应用已接受写入并消费排队的对话输入；如果没有消费输入启动新工作，则追加结果为 failed 的 `operation_finished`。恢复绝不会把这种运行判为 completed；
+- 未完成任务 → 在消费新的检查点输入前恢复同一任务；若尚未达到上限则开始下一次尝试，否则令操作失败。压缩任务使用记录中的 `compactionReason` 恢复；
 - 其他情况 → 从下一检查点继续，待处理写入和队列项在那里正常应用。
 
 恢复追加与普通追加完全相同，只多一条规则：预分配 ID 已存在时跳过。恢复过程中再次崩溃，只会留下更少的待恢复工作；再次运行恢复流程总是安全的。恢复绝不会重复执行结果未知的副作用，也不会重跑被中断的钩子处理器（第 1 节）。
@@ -531,21 +617,30 @@ interface AgentLane {
   skill(name: string, additionalInstructions?: string): Promise<RunResult>;
   promptFromTemplate(name: string, args?: string[]): Promise<RunResult>;
   compact(options?: { customInstructions?: string }): Promise<CompactionResult>;
-  navigateTree(targetId: string, options?: NavigateOptions): Promise<NavigationResult>;
+  navigateTree(targetId: string | null, options?: NavigateOptions): Promise<NavigationResult>;
   resume(): Promise<ResumeResult>;       // continue this lane's open operation
   abort(): Promise<AbortResult>;         // durable on resolve; reconciliation runs in background
 
-  // Queues. Durable on resolve (queue_enqueued record). steer/followUp
-  // require an active run; nextRun works anytime.
+  // Queues. Durable on resolve (queue_enqueued record); the returned
+  // entryId identifies the item until consumption. steer/followUp require
+  // an active run; nextRun and cancelQueued work anytime.
   steer(text: string, images?: ImageContent[]): Promise<QueueResult>;
   steer(message: AgentMessage): Promise<QueueResult>;
   followUp(text: string, images?: ImageContent[]): Promise<QueueResult>;
   followUp(message: AgentMessage): Promise<QueueResult>;
   nextRun(text: string, images?: ImageContent[]): Promise<QueueResult>;
   nextRun(message: AgentMessage): Promise<QueueResult>;
+  /** Durably retract a pending queue item (queue_cancelled record). */
+  cancelQueued(entryId: string): Promise<CancelQueuedResult>;
 
   waitForIdle(): Promise<void>;
   runWhenIdle(callback: () => void | Promise<void>): Promise<void>;   // runtime-only
+
+  // Manual drive controls. Section 15 defines their exact behavior; they
+  // are usable only with AgentHarnessOptions.drive === "manual".
+  peekAction(): Promise<ActionInfo | undefined>;
+  executeAction(): Promise<ActionInfo | undefined>;
+  runToCompletion(): Promise<void>;
 
   // Persisted configuration — entries on the path behind this lane's leaf,
   // resolved by point queries. Setters resolve on durable acceptance;
@@ -554,8 +649,9 @@ interface AgentLane {
   getThinkingLevel(): Promise<ThinkingLevel>; setThinkingLevel(level: ThinkingLevel): Promise<void>;
   getActiveTools(): Promise<string[]>;        setActiveTools(names: string[]): Promise<void>;
 
-  /** This lane's view of the tree: reads default to this lane's leaf,
-      appends chain to it (deferred while this lane has a step in flight). */
+  /** This lane's view of the tree: reads default to this lane's leaf;
+      appends defer while a run is open and otherwise chain to the leaf
+      (section 12). */
   session: SessionTree;
 
   /** Scoped: this lane's transcript, state, queues, and events (section 9). */
@@ -574,16 +670,12 @@ class AgentHarness implements AgentLane {
     suspended: SuspendedOperation[];
   }>;
 
-  // Lane management. Names are application keys ("slack:1719432.0021").
-  // Handles are stateless facades bound to the name: any number may exist,
-  // all equivalent; identity is the name, never the object. deleteLane
-  // invalidates all handles of that name; createLane under the same name
-  // rebinds them — names are external identities, so that is the intent.
+  // Lane management. Names are permanent application keys
+  // ("slack:1719432.0021"). Handles are stateless facades bound to the
+  // name: any number may exist, all equivalent; identity is the name,
+  // never the object. Lanes are not deleted or renamed.
   lane(name: string): Promise<AgentLane | undefined>;    // lookup, never creates
   createLane(name: string, at: string | null): Promise<LaneResult>;
-  /** Rejected while the lane's operation is active or suspended.
-      "main" cannot be deleted. */
-  deleteLane(name: string): Promise<LaneResult>;
   /** Inventory. Always includes "main". */
   lanes(): Promise<LaneInfo[]>;
 
@@ -648,6 +740,11 @@ interface AgentHarnessOptions {
   compaction?: CompactionSettings;
   steeringMode?: QueueMode;
   followUpMode?: QueueMode;
+  /** automatic: operation methods drive their procedures to completion.
+      manual: the operation's effects park at the gate; peekAction() /
+      executeAction() / runToCompletion() drive them. Deterministic tests
+      and debuggers. Section 15. */
+  drive?: "automatic" | "manual";       // default automatic
 
   // Projection
   /** AgentMessage → provider messages, before each request. Default handles
@@ -657,6 +754,9 @@ interface AgentHarnessOptions {
   /** Custom entry → context messages, at context build. Entries without a
       projector never enter provider context. */
   entryProjectors?: Record<string, EntryProjector>;
+
+  // Telemetry. The default context is a no-op. Section 18.
+  context?: ExecutionContext;
 }
 ```
 
@@ -693,7 +793,12 @@ type NavigationResult =
   | { ok: false; outcome: "failed"; runId: string; error: ErrorInfo }
   | Failure;
 
-type QueueResult = { ok: true } | Failure;
+type QueueResult = { ok: true; entryId: string } | Failure;
+
+type CancelQueuedResult =
+  | { ok: true }                                            // entry will never be appended
+  | { ok: false; outcome: "already_consumed" | "already_cleared" }
+  | Failure;                                                // unknown id: rejected
 
 type ResumeResult =
   | ({ kind: "run" } & RunResult)
@@ -701,7 +806,9 @@ type ResumeResult =
   | ({ kind: "navigation" } & NavigationResult);
 ```
 
-拒绝代码包括：`busy`（当前 lane 正忙）、`no_active_run`、`nothing_to_resume`、`missing_identities`、`invalid_message`、`unknown_skill`、`unknown_template`、`unknown_target`、`unknown_lane`、`lane_exists`、`invalid_lane`、`nothing_to_compact`、`closed` 和 `faulted`。
+拒绝代码包括：`busy`（当前 lane 正忙）、`no_active_run`、`no_active_operation`、`nothing_to_resume`、`missing_identities`、`invalid_message`、`unknown_skill`、`unknown_template`、`unknown_target`、`unknown_queue_item`、`unknown_lane`、`lane_exists`、`invalid_lane`、`nothing_to_compact`、`closed` 和 `faulted`。
+
+`cancelQueued` 的结果对应 mutation line 上可能出现的历史：`already_consumed` 表示条目已经存在，模型已经看到或将会看到它；`already_cleared` 表示 abort 已排空该项，或更早的 cancel 已经获胜。
 
 `finalMessage` 是本次运行中最新一条可投影为助手消息的条目，`finalEntryId` 是该条目的 ID。`leafId` 是操作结束时 lane 的叶节点，它为分支查询提供无竞态锚点（`findEntriesOnBranch({ start: leafId })`）。如果最终助手消息之后还应用了延迟写入，两者会不同。结果中不重复完整转录；转录保存在会话里，并已通过事件交付。
 
@@ -714,7 +821,7 @@ interface SuspendedOperation {
   id: string;
   startedAt: number;                             // Unix ms, from the operation_started record
   reason: "crash" | "deferred";
-  prompt?: (TextContent | ImageContent)[];       // runs: original prompt, for display
+  prompt?: AgentMessage[];                       // runs: normalized original prompt
   deferred?: DeferredHandle;                     // reason "deferred"
   aborting?: { steer: AgentMessage[]; followUp: AgentMessage[] };  // abort accepted pre-crash;
                                                  // cleared payloads, offered for requeue
@@ -772,6 +879,11 @@ start((event) => send(client, event));                // flush buffer in order, 
 `watch()` 只观察一个 lane：该 lane 的转录、操作状态、队列、待处理写入和事件。Slack 线程渲染器只会看到自己的线程。`watchSession()` 是会话级观察器：提供 lane 清单，不含转录，事件流不做过滤。仪表盘可组合使用两者：`watchSession()` 展示总览，打开某个线程时再调用 `lane.watch()`。
 
 ```ts
+interface QueuedItem {
+  entryId: string;                     // correlates with QueueResult and cancelQueued
+  message: AgentMessage;
+}
+
 interface LaneSnapshot {
   lane: string;
   /** This lane's branch, oldest first: the context window plus its
@@ -799,8 +911,8 @@ interface LaneSnapshot {
     retry?: { attempt: number; maxAttempts: number; nextAttemptAt: number };
   };
 
-  queues: { steer: AgentMessage[]; followUp: AgentMessage[]; nextRun: AgentMessage[] };
-  pendingWrites: { id: string; entry: Entry }[];
+  queues: { steer: QueuedItem[]; followUp: QueuedItem[]; nextRun: QueuedItem[] };
+  pendingWrites: { id: string; entry: ProvisionedEntry }[];
 
   faulted: boolean;                      // harness-wide, mirrored into every snapshot
 }
@@ -816,7 +928,7 @@ interface SessionSnapshot {
 - 配置不进入快照。Getter 返回当前值；`config_update` 事件（第 10 节）通知 UI 重新读取，保持单一事实来源。
 - `streamingMessage` 和 `runningTools` 让步骤中途接入的客户端可以立即渲染，而无需重放事件。
 - 重新连接意味着重新调用 `watch()`。连接仍存活的 Harness 时，新快照包含实时进度。只有进程死亡才会丢失流状态；恢复后的 Harness 不再报告部分流，而是在快照中显示挂起操作。持久转录无论哪种情况都保持完整。传输断线后的连接存续由服务层负责。
-- Lane watcher 接收第 10 节的完整事件词汇，但只保留本 lane 事件。`watchSession()` 和 `events.on(type, listener)` 接收全部事件；`events.on` 只提供实时事件，没有快照和缓冲。
+- Lane watcher 接收第 10 节属于本 lane 的事件，以及 `fault` 等 Harness 全局事件。`watchSession()` 和 `events.on(type, listener)` 接收全部事件；`events.on` 只提供实时事件，没有快照和缓冲。
 - 各 watcher 相互独立，各自拥有缓冲区和 `start()` 门槛。
 
 ## 10. 事件
@@ -826,12 +938,12 @@ interface SessionSnapshot {
 保证：
 
 - 被动。监听器抛出的错误会被捕获，并通过 `handler_error` 事件和遥测报告，绝不影响执行。处理 `handler_error` 的监听器再次抛错时，只进入遥测，不再发事件。
-- 有序。Watcher 和 `events.on` 的交付顺序都与进程顺序一致。
+- 有序。Watcher 和 `events.on` 的交付顺序都与进程顺序一致。并发 lane 的被动事件不保证按 `seq` 交付；需要持久顺序的消费者应使用 `getLog()`。
 - 不持久化、不重放。重新连接时重新调用 `watch()`。
 - 报告持久事实的事件只会在该事实提交后发出；事件宣布的内容已经可以查询。
 - 事件报告钩子转换后的最终值。
 - 载荷可 JSON 序列化且不含秘密，服务器可以原样代理。模型、工具等活动对象只按名称引用，不嵌入载荷。
-- 每项事件都携带 `lane: string`（下文省略）。操作范围事件带 `runId`，步骤范围事件带 `stepId`；恢复产生的工作还带 `recovery: true`。
+- Lane 范围事件携带 `lane: string`（下文省略）；`fault` 等 Harness 全局事件不携带。操作范围事件带 `runId`，步骤范围事件带 `stepId`；恢复产生的工作还带 `recovery: true`。
 
 ### 目录
 
@@ -862,13 +974,13 @@ interface SessionSnapshot {
 // Tools
 { type: "tool_start";  runId; stepId; toolCallId; toolName; args }      // effective args
 { type: "tool_update"; runId; stepId; toolCallId; toolName; partialResult }
-{ type: "tool_end";    runId; stepId; toolCallId; toolName; result; isError }
+{ type: "tool_end";    runId; stepId; toolCallId; toolName; result; isError; terminate }
 
 // Tree, queues, facts
 { type: "entry_added";   entry: Entry }              // non-message entries
 { type: "write_pending"; runId; entryId; entry }     // deferred write accepted; entry_added
                                                      // or message_end follows with the same id
-{ type: "queue_update";  steer: AgentMessage[]; followUp: AgentMessage[]; nextRun: AgentMessage[] }
+{ type: "queue_update";  steer: QueuedItem[]; followUp: QueuedItem[]; nextRun: QueuedItem[] }
 { type: "fact_update" } & (
   | { fact: "name";  name: string }
   | { fact: "label"; targetId: string; label: string | undefined })
@@ -891,7 +1003,6 @@ interface SessionSnapshot {
 
 // Lanes
 { type: "lane_created"; at: string | null }
-{ type: "lane_deleted" }
 ```
 
 ### 嵌套关系
@@ -914,18 +1025,24 @@ UI 的忙碌指示器覆盖 `run_start` 到 `run_end`，以及独立操作的 `c
 
 ## 11. 钩子
 
-钩子是需要等待完成的拦截点。注册方式与事件一致：
+钩子是需要等待完成的拦截点。注册方式与事件一致，并可提供稳定的注册 ID：
 
 ```ts
 const off = harness.hooks.on("before_tool", async (event) => {
   if (event.toolName === "bash") return { block: { reason: "not allowed" } };
 });
+
+harness.hooks.on("before_run", async () => ({
+  resumeData: { version: 1 },
+}), { id: "extension.example" });
 ```
 
 全部钩子采用统一语义：
 
 - 钩子在 Harness 级注册，每个钩子事件都携带 `lane`（下文省略）。处理器可据此限定作用域。是否需要按 lane 注册，留作第 19 节的开放问题。
-- 处理器按注册顺序串行运行。每个转换处理器都看到前一个处理器的输出。
+- `before_run` 与 `before_resume` 的注册必须有稳定 `id`。同一钩子名称内 ID 唯一，重复注册会同步拒绝。扩展在重启前后为两个钩子使用相同 ID；runner 把每个 `before_run` 处理器的 `resumeData` 存在其 ID 下，并只把同一 ID 对应的值交给 `before_resume`。
+- `before_run` 在 caller prompt（调用方提示词）经过规范化之后、lane mutation line 之外、接受之前运行。它看不到已经捕获的 nextRun 项；接受变更会在之后捕获这些项（第 15 节）。如果接受被拒绝，例如 lane 正忙，则丢弃钩子输出。
+- 处理器按注册顺序串行运行。每个转换处理器都看到前一个处理器的输出；返回的 `messages` 依次追加，返回的 `systemPrompt` 替换当前值。
 - 处理器抛错不会使运行失败：该处理器被跳过，通过 `handler_error` 报告，然后继续执行剩余处理器。唯一例外是 `before_tool`，它会以关闭方式失败——处理器抛错会阻止工具。不能因为策略处理器损坏，就放行它本来可能阻止的工具。
 - 进入持久状态的钩子结果必须先持久化再继续执行：`before_run` 的输出写入 `operation_started` 记录，`before_tool` 的有效参数写入 `tool_started` 记录。
 - 事件只报告钩子转换后的最终值，观察者不会看到转换前状态。
@@ -938,25 +1055,31 @@ const off = harness.hooks.on("before_tool", async (event) => {
 // Once per run, before acceptance. Not re-run on retry or resume; its
 // output is persisted in the operation_started record.
 before_run: {
-  event:  { prompt: (TextContent | ImageContent)[]; systemPrompt: string; resources };
+  event:  { prompt: AgentMessage[]; systemPrompt: string; resources };
   result: {
     messages?: AgentMessage[];       // persisted as entries after the prompt
     systemPrompt?: string;           // persisted override, fixed for the run
-    resumeData?: JsonValue;          // per extension id; handed to before_resume
+    resumeData?: JsonValue;          // stored under this handler's registration id
   } | undefined;
 }
 
 // On resume(), before any effect. Rebuilds process-local extension state.
 // Must be idempotent: a crash can rerun it. Cannot rewrite the prompt.
 before_resume: {
-  event:  { runId; kind; prepared: { prompt; systemPromptOverride? }; resumeData? };
+  event:
+    | { runId; kind: "run"; prepared: { prompt: AgentMessage[]; systemPromptOverride? };
+        resumeData?: JsonValue }
+    | { runId; kind: "compaction" | "navigation"; resumeData?: JsonValue };
   result: void;
 }
 
-// When nothing is pending: no tool continuation, no queued messages.
-// Returned or enqueued follow-ups continue the same run. May fire again
-// after a crash at the same boundary; handlers that must not double-fire
-// keep their own durable marker.
+// At a normal finish boundary: no tool continuation, no queued messages.
+// Returned follow-ups continue the same run; the runner commits them
+// conditionally — an abort that wins while the hook runs drops the
+// follow-up (section 15). Does not run for abort, terminal failure, or
+// exhausted auto-compaction. May fire again after a crash at the same
+// boundary; handlers that must not double-fire keep their own durable
+// marker.
 before_run_end: {
   event:  { runId; messages: AgentMessage[] };
   result: { followUp?: string } | undefined;
@@ -1010,7 +1133,8 @@ after_tool: {
 // Structural operations ------------------------------------------------
 
 // Decline, adjust, or supply the summary. Runs after operation_started,
-// live and on resume alike; not re-run if the result entry exists.
+// live and on resume alike. Not re-run when the result entry exists or a
+// task_attempt already durably selected generated-summary work.
 before_compaction: {
   event:  { reason: "manual" | "threshold" | "overflow"; preparation: CompactionPreparation; customInstructions? };
   result: { decline?: boolean; compaction?: CompactResult } | undefined;
@@ -1039,8 +1163,8 @@ before_navigation: {
 | `after_response` | 每次响应 | 每次响应 | 每次响应 |
 | `before_tool` | 每次调用 | — | 已存在 `tool_started` 时不执行 |
 | `after_tool` | 每个实际执行结果 | — | 只有安全重放时执行 |
-| `before_compaction`、`before_navigation` | 每个操作 | 否 | 结果条目已存在时不执行 |
-| `before_run_end` | 每个结束边界 | — | 恢复再次到达该边界时执行，可能重复 |
+| `before_compaction`、`before_navigation` | 每个操作 | 否 | 结果条目或生成摘要的 `task_attempt` 已存在时不执行 |
+| `before_run_end` | 每个正常结束边界 | — | 恢复再次到达该边界时执行，可能重复；abort、终态失败或自动压缩耗尽时绝不执行 |
 
 ## 12. Session 与 SessionTree
 
@@ -1061,7 +1185,8 @@ interface MessageEntry           extends EntryBase { type: "message"; message: A
 interface ModelChangeEntry       extends EntryBase { type: "model_change"; provider: string; modelId: string }
 interface ThinkingLevelEntry     extends EntryBase { type: "thinking_level_change"; thinkingLevel: string }
 interface ActiveToolsEntry       extends EntryBase { type: "active_tools_change"; activeToolNames: string[] }
-interface CompactionEntry        extends EntryBase { type: "compaction"; summary: string; firstKeptEntryId?: string;
+interface CompactionEntry        extends EntryBase { type: "compaction"; summary: string;
+                                                     retainedTail: AgentMessage[];
                                                      tokensBefore: number; details?; usage? }
 interface BranchSummaryEntry     extends EntryBase { type: "branch_summary"; fromId: string; summary: string;
                                                      details?; usage? }
@@ -1071,11 +1196,24 @@ type Entry = MessageEntry | ModelChangeEntry | ThinkingLevelEntry | ActiveToolsE
            | CompactionEntry | BranchSummaryEntry | CustomEntry;
 ```
 
-v3 文件还包含 `custom_message`、`label` 和 `session_info` 条目。读取时会转换：`custom_message` 变成自定义智能体消息，另外两类变成全局事实（按文件位置取最新值）。它们的 `parentId` 没有含义，读取时忽略。
+v4 工具结果 `MessageEntry` 还会在 `message` 旁持久化最终批次控制决定 `terminate?: true`。它是第 7 节归并流程使用的编排状态，绝不进入模型上下文；投影为提供商消息时忽略它。工具 API 层的 `AgentToolResult.terminate` 已存在，但 `ToolResultMessage` 不携带该字段，因此 entry 字段就是持久形式。
+
+每个 v4 压缩条目——无论由模型生成还是钩子提供——都保存完整 `retainedTail`；空尾部写作 `[]`，不能省略。压缩条目是自包含检查点，构建上下文时绝不再向它之前读取。
+
+v3 文件还包含 `custom_message`、`label`、`session_info` 和 `leaf` 条目，以及使用 `firstKeptEntryId` 的旧压缩条目。加载时先规范化，再暴露 v4 树：
+
+- `custom_message` 变成自定义智能体消息。
+- `label` 和 `session_info` 变成全局事实（按文件位置取最新值）并从逻辑树消失；标签指向最近一个保留的父条目。
+- `leaf` 条目消失；`main` 的叶节点先通过最后一个 `leaf` 条目解析，如果目标被丢弃，再落到最近保留的祖先。
+- 被丢弃条目的每个保留子条目都重新挂到该条目最近的保留祖先。
+- 旧压缩条目在自身分支上解析 `firstKeptEntryId`，并把该范围物化为 `retainedTail`。v4 既不暴露也不持久化 `firstKeptEntryId`。
+- v3 条目使用 ISO 字符串时间戳，加载时转成 Unix 毫秒。
+
+只读打开不会修改物理 v3 文件；第一次 v4 写入时才持久化规范化形式（第 13 节）。
 
 ### SessionTree
 
-`SessionTree` 是面向树的契约。每个 lane 暴露一个视图（`lane.session`）；`Session` 本身则为 `main` 实现这套接口。读取始终直接通过。Lane 视图上的写入，如果该 lane 正在执行步骤，就会延迟；独立 `Session` 上的写入立即应用。
+`SessionTree` 是面向树的契约。每个 lane 暴露一个视图（`lane.session`）；`Session` 本身则为 `main` 实现这套接口。读取始终直接通过。Lane 视图上的写入进入该 lane 的 mutation line：运行处于打开状态（包括挂起和取消）时变成持久延迟写入；压缩或导航期间等待操作结束；lane 空闲时直接追加。没有附着 Harness 的独立 `Session` 上，写入立即应用。
 
 ```ts
 interface EntryQuery {
@@ -1125,41 +1263,52 @@ interface SessionTree {
 - `newestFirst` 配合 `stopAtType: "compaction"` 会停在最新压缩处，也就是当前上下文窗口。
 - `type` 和 `customType` 过滤结果；`stopAt` 条目只有通过过滤时才返回。
 - 扩展模式：有效状态用 `findEntryOnBranch({ type: "custom", customType })`，集合用 `findEntriesOnBranch(...)`，全局清单用 `findEntries(...)`。
-- 构建上下文时，会从分支扫描到最新压缩，再经过 `entryProjectors` 和 `toProviderMessages` 投影。
+- 构建上下文时，会从分支扫描到最新压缩，再经过 `entryProjectors` 和 `toProviderMessages` 投影。投影顺序是压缩摘要、物化的 `retainedTail`、压缩之后的条目；绝不读取压缩之前的内容。
 - `SessionTree` 没有导航方法；移动 lane 应调用 lane 上的 `navigateTree()`。
 
 读取一致性：finder 和 `getEntry` 只返回已提交条目。延迟写入在应用之前不在树中，因此处理器追加后立即查询，看不到自己的写入。快照会显示待处理写入，并可通过预分配 ID 关联。
 
 ### Session
 
-`Session` 增加 lane 接口和记录日志。它可以不依赖 Harness 独立使用；Harness 是记录的唯一写者，但 lane、条目和事实都属于 Session 层。
+`Session` 增加 lane 接口和记录日志。它可以不依赖 Harness 独立使用。生产环境由 Harness 写记录；恢复 fixture（夹具）和 Tier A 测试也通过同一 API 预填记录。Lane、条目和事实都属于 Session 层。
 
 ```ts
 class Session implements SessionTree {          // bound to "main"
+  constructor(storage: SessionStorage, options?: { idGenerator?: IdGenerator });
+  /** Process-local id provisioning used by Session and harness. Default
+      UUIDv7; tests inject a deterministic generator. Sync by design. */
+  readonly idGenerator: IdGenerator;
+
   /** SessionTree bound to a lane: reads default to its leaf, appends chain
       to it and advance it. The only write-binding mechanism; no SessionTree
       method takes a lane parameter. view("main") behaves like the Session. */
   view(lane: string): SessionTree;
 
-  // Lanes — pointer management. Durable via storage (section 13).
+  // Lanes — permanent named pointers. Durable via storage (section 13).
   getLanes(): Promise<{ lane: string; leafId: string | null }[]>;
   createLane(lane: string, at: string | null): Promise<void>;   // rejects existing names
-  deleteLane(lane: string): Promise<void>;                      // "main" rejected
   moveLane(lane: string, to: string | null): Promise<void>;
 
-  // Records — harness and recovery only. The moveLane option serves
-  // navigation: the leaf move and the operation_finished record are one
-  // atomic write (section 6).
-  appendRecord(record: NewRecord, options?: { moveLane?: { lane: string; to: string | null } }): Promise<Record>;
-  findRecords(query?: { lane?: string; type?: Record["type"]; runId?: string;
+  /** Low-level provisioned append for the harness, recovery, and test
+      fixtures. Bypasses the SessionTree deferral policy; a harness caller
+      already holds the lane mutation line. */
+  appendEntry<T extends Entry>(entry: ProvisionedEntry<T>, lane: string): Promise<T>;
+
+  // Records — harness and recovery only.
+  appendRecord(record: NewRecord): Promise<LaneRecord>;
+  findRecords(query?: { lane?: string; type?: LaneRecord["type"]; runId?: string;
                         afterSeq?: number; order?; limit? }): Promise<Record[]>;
   /** Full chronological view: entries, records, facts, lane moves,
       merged by seq. Debugging and tests. */
   getLog(options?: { afterSeq?: number; limit?: number }): Promise<LogItem[]>;
 }
+
+interface IdGenerator { next(): string; }
 ```
 
 旧 `getStorage()` 逃生舱被删除。全部写入都经过 `Session`，从而维持存储契约所依赖的单写者假设。
+
+**所有权规则：** 应用把 `Session` 交给 `AgentHarness.create()` 后，在 `close()` 完成之前，只能通过 Harness 及其 lane 视图修改该会话。继续通过原独立引用并发写入属于调用方不受支持的误用；Harness 不为此增加任何协调机制。
 
 ## 13. 存储
 
@@ -1174,16 +1323,14 @@ interface SessionStorage {
   // Lanes
   getLanes(): Promise<{ lane: string; leafId: string | null }[]>;
   createLane(lane: string, at: string | null): Promise<void>;
-  deleteLane(lane: string): Promise<void>;
   moveLane(lane: string, to: string | null): Promise<void>;
 
   /** Durable on resolve. Input carries no parentId, seq, or timestamp;
       storage assigns all three. parentId is the lane's current leaf; the
       entry becomes the lane's new leaf, in the same transaction. Callers
       cannot pass a stale parent because they never pass one. */
-  appendEntry(entry: NewEntry, lane: string): Promise<Entry>;
-  appendRecord(record: NewRecord, options?: { moveLane? }): Promise<Record>;
-  createEntryId(): Promise<string>;
+  appendEntry<T extends Entry>(entry: ProvisionedEntry<T>, lane: string): Promise<T>;
+  appendRecord(record: NewRecord): Promise<LaneRecord>;
 
   // Reads
   getEntry(id: string): Promise<Entry | undefined>;
@@ -1203,16 +1350,19 @@ interface SessionStorage {
 全部后端都遵守以下契约：
 
 - 条目、记录、事实和 lane 移动共用一个单调递增的 `seq`。
+- Storage 会把会话全部 lane 的并发写入线性化，并在每次写入的原子提交内分配 `seq`；调用方从不读取、预留或递增序号。写入 Promise 按提交顺序完成。Lane mutation line（第 15 节）串行化决定，本条规则串行化其下方的写入；二者都不可缺少，也不能相互替代。
 - 写入 Promise 完成时即已持久化，之后才发事件。
-- ID 在会话内唯一，追加时强制校验。
+- `Session` 与 Harness 使用 `session.idGenerator` 预分配 ID；Storage 在追加时强制保证会话内唯一。
+- 每个持久载荷都必须可 JSON 序列化。`Session` 在分发前校验，确保 Memory、JSONL 和 SQLite 接受相同的值；Memory 不能保留 JSONL 会拒绝的值。
 - 读取返回不可变数据。
+- 不提供条件写入。单写者加 lane mutation line 已让 compare-and-set（比较并交换）没有必要；Storage 只需普通追加和指针/事实更新。
 - 每个会话只有一个写者，由服务层保证；SQLite 自身还会拒绝第二个写者。限制以会话为单位，不是以后端为单位：一个 SQLite 数据库可以承载多个会话，每个会话各有一个写者。
 - 任意写入失败都会使 Harness 进入故障状态（第 4 节）。存储仍然是有效前缀。
 - 全局事实和 lane 移动都保留完整历史，不覆写旧值；按 `seq` 取最新值。插入而非更新实现更便宜，而 lane 移动历史也可在未来作为 reflog 使用。
 
 ### 内存
 
-使用普通数据结构：条目映射、记录列表、lane 映射、事实列表和一个序号计数器。追加时校验、克隆并提交；读取时克隆返回。它是参考实现，等价性测试会先对它运行。
+使用普通数据结构：条目映射、记录列表、lane 映射、事实列表、一个序号计数器和一条会话级写入队列。追加先校验、克隆，在队列头部分配 `seq` 后提交；读取时克隆返回。它是参考实现，等价性测试会先对它运行。
 
 ### JSONL
 
@@ -1222,22 +1372,23 @@ interface SessionStorage {
 {"kind":"header", "version":4, id, createdAt, cwd, parentSessionId?}
 {"kind":"entry",  "lane":"main", id, parentId, type, timestamp, ...}
 {"kind":"record", "lane":"main", id, runId?, type, timestamp, ...}
-{"kind":"lane",   "lane":"slack:t1", "leafId":"e42"}        // create/move; "deleted":true deletes
+{"kind":"lane",   "lane":"slack:t1", "leafId":"e42"}        // create or move
 {"kind":"fact",   "fact":"name",  "name":"Refactor auth"}
 {"kind":"fact",   "fact":"label", "targetId":"e17", "label":"checkpoint"}
 ```
 
-- 打开时把整个文件读入内存，全部查询都针对该状态执行。追加在实例内部串行化，每次写一行。`seq` 就是行位置。
+- 打开时把整个文件读入内存，全部查询都针对该状态执行。一条会话级追加队列串行化所有 lane 的写入，每次一行；队列分配 `seq`，队列顺序就是行顺序。本节每种存储变更都恰好是一行，整个设计不需要多行原子写入。
 - 条目行上的 `lane` 是信封元数据：重放时用它推导每个 lane 的叶节点（最后一条 lane 条目行，除非之后有 `lane` 行覆盖）。解码后该字段消失；条目只暴露 `seq`，不暴露 lane。
 - **尾部撕裂：** 最后一行格式错误时，视为追加中途崩溃，打开时截断；该写入从未得到确认，因此没有数据丢失。其他位置的格式错误都属于数据损坏，打开时拒绝。
 - 持久性承诺以进程崩溃为边界，即追加调用完成。不承诺 fsync；未来若需要断电安全，必须作为显式能力提供。
-- **v3 文件：** 只有条目，没有 `kind` 标记。读取转换见第 12 节；全部条目的 lane 都是 `main`，叶节点是最后一个条目。第一次追加 v4 数据前，文件会用临时文件加 rename 方式重写一次 v4 头。只读打开绝不重写。
+- **v3 文件：** 只有条目，没有 `kind` 标记。读取转换见第 12 节；全部条目的 lane 都是 `main`，`main` 叶节点会通过最后一个 `leaf` 条目解析到最近保留祖先。第一次追加 v4 数据前，文件会用临时文件加 rename 方式重写一次 v4 头。这是兼容策略允许的唯一转换；只读打开绝不重写。
 
 ### SQLite
 
 使用全新模式；现有开发中数据库直接丢弃。引擎设计沿用当前引擎，只是每个 lane 各有一个持久叶节点，而不是单个隐式活动叶节点。
 
 ```sql
+session_sequences (session_id, next_seq)                    -- atomic seq allocator
 entries        (session_id, seq, id, parent_id, type, timestamp, payload)
 records        (session_id, seq, id, lane, run_id, type, op_kind, timestamp, payload)
 lanes          (session_id, lane, leaf_id)          -- current pointer per lane
@@ -1265,7 +1416,7 @@ branch_entries: (session_id, branch_id, entry_type, entry_seq)
 1. 通过反向索引查找包含 `start` 的任意分支。
 2. 对该分支执行范围扫描：`entry_seq <= start.seq`。父节点总早于子节点，所以路径顺序就是 seq 顺序。连接条目后再应用过滤与停止条件。
 
-**追加计划**——`appendEntry(entry, lane)` 在一个事务中完成：
+**追加计划**——`appendEntry(entry, lane)` 在一个事务中完成。Storage 实例会先把写入排队，再打开事务；事务递增会话的序号行并使用返回值，因此并发 lane 调用不可能得到相同 `seq`，其 Promise 也按该顺序完成：
 
 1. 读取 `leaf = lanes[lane].leaf_id`，分配 `seq`，写入条目，`parent_id = leaf`。
 2. 查询 `branch_tips`：是否有分支结束于 `leaf`？
@@ -1307,7 +1458,7 @@ Case 4 — a branch still ends at an entry that has children.
   The has-children test would copy needlessly; the tip test never does.
 ```
 
-没有任何 lane 解析到的陈旧分支也会保留，与当前引擎一致。删除 lane 只移除指针，分支行仍保留。
+没有任何 lane 解析到的陈旧分支也会保留，与当前引擎一致。
 
 每个恢复查询都是一次索引定位加有界扫描：按 `(lane, type, seq)` 查未结束操作；按 `(lane, type, op_kind, seq)` 查最近一次运行类型开始；同一索引取得操作之后的记录；再从该 lane 叶节点用上述读取计划获取自有条目。不会触碰其他 lane 的活动数据。
 
@@ -1351,6 +1502,15 @@ export function streamAssistant(
 
 ### 工具执行
 
+工具声明恢复安全性；省略时等价于 `"never"`：
+
+```ts
+interface AgentTool {
+  replay?: "never" | "safe";
+  // existing fields
+}
+```
+
 每次工具调用分为三个阶段并分别暴露，因为 Harness 需要在阶段之间插入写入，而恢复流程需要跳过阶段 1，直接执行阶段 2 和阶段 3：
 
 ```ts
@@ -1360,7 +1520,8 @@ type ImmediateOutcome  = { kind: "immediate"; result: AgentToolResult; isError: 
 type FinalizedToolCall = { toolCall: AgentToolCall; result: AgentToolResult; isError: boolean };
 
 /** Phase 1 — clearance. Tool lookup, prepareArguments, schema validation,
-    beforeToolCall (may block), abort checks. No effect starts here. */
+    beforeToolCall (may replace args or block), validation of replacement
+    args, abort checks. No effect starts here. */
 export function prepareToolCall(
   toolCall: AgentToolCall, tools: AgentTool[], callbacks: ToolCallbacks, signal?: AbortSignal,
 ): Promise<PreparedToolCall | ImmediateOutcome>;
@@ -1383,15 +1544,19 @@ export function createToolResultMessage(finalized: FinalizedToolCall): ToolResul
 export function createErrorToolResult(text: string): AgentToolResult;
 
 export interface ToolCallbacks {
-  beforeToolCall?(call, args, signal): Promise<{ block?: { reason: string } } | undefined>;
+  beforeToolCall?(call, args, signal): Promise<{
+    args?: Record<string, unknown>;
+    block?: { reason: string };
+  } | undefined>;
   afterToolCall?(call, result, isError, signal): Promise<ToolResultPatch | undefined>;
   /** Between phases 1 and 2: the durability point. The harness writes its
       tool_started record here. Called in source order in both modes —
       preparation is always sequential. */
-  onToolStart?(call: AgentToolCall, effectiveArgs: unknown): Promise<void>;
+  onToolStart?(call: AgentToolCall, effectiveArgs: Record<string, unknown>): Promise<void>;
   /** After phase 3, before the result message is emitted; source order.
-      The harness appends the result entry here. */
-  onToolResult?(message: ToolResultMessage): Promise<void>;
+      The harness appends the result entry here, persisting the finalized
+      terminate decision on it (section 12). */
+  onToolResult?(message: ToolResultMessage, terminate: boolean): Promise<void>;
 }
 
 /** The batch driver. Rules, preserved from the current loop:
@@ -1417,13 +1582,179 @@ export function executeToolBatch(
 
 ## 15. Harness 内部实现
 
-下列代码基于第 14 节的基础构件，规定 Harness 的行为。实时调用与恢复调用执行同一套过程：`prompt()` 写入 `operation_started` 后调用 `runProcedure()`；`resume()` 在操作已经记录的前提下调用它。全部状态都按 lane 隔离，不同 lane 的过程可以并发，只有存储追加路径共享。
+下列代码基于第 14 节的基础构件，规定 Harness 的行为。实时调用与恢复调用执行同一套过程：`prompt()` 在接受后运行 `runProcedure()`；`resume()` 在操作已经记录的前提下运行它。全部状态都按 lane 隔离，不同 lane 的过程可以并发，只有存储追加路径共享。
 
-两个内部错误类用于控制流程。`RunFailed` 转换为结果为 `failed` 的 `operation_finished`；`AppendFailed` 转换为 Harness 故障。两者都不会逃逸到调用方。第三个信号 `Park` 不是错误：延迟句柄持久化后，它会展开调用栈并挂起运行。
+第三部分没有在第二部分之上增加新的持久语义，只增加两套机制：**effects 边界**让每个崩溃位置都可以单步执行；**lane mutation line** 则消除运行过程与公开 lane 接口之间“先检查、后行动”的竞态。
+
+### Effects 边界
+
+过程执行的每个 effect 都经过注入的 `Effects` 句柄 `fx`。在 `drive: "automatic"` 中，句柄直接转发到 session、models、tools 和 hook runner；在 `drive: "manual"` 中，同一句柄由下述 gate 包装。方法清单就是完整的崩溃位置目录：停在任一调用前后，恰好对应第 6 节的一种 X 状态。
+
+```ts
+interface Effects {
+  // Durable writes. Each validates and commits at the head of the lane's
+  // mutation line (below), then updates LaneState.
+  appendEntry(entry: ProvisionedEntry): Promise<Entry>;
+  appendRecord(record: NewRecord): Promise<LaneRecord>;
+  moveLane(to: string | null): Promise<void>;
+  setFact(fact: FactWrite): Promise<void>;
+
+  // Conditional commits. Decision and write in one mutation-line job.
+  tryFinishRun(runId: string, outcome: "completed" | "failed",
+               error?: ErrorInfo): Promise<"finished" | "continue">;
+  finishOperation(runId: string, outcome: "completed" | "declined" | "failed" | "aborted",
+                  error?: ErrorInfo): Promise<"finished" | "continue">;
+  commitRunEndFollowUp(runId: string, item: ProvisionedEntry): Promise<"committed" | "dropped">;
+  consumeQueueItem(runId: string, queue: "steer" | "followUp",
+                   entryId: string): Promise<"consumed" | "skipped">;
+  applyPendingWrite(runId: string, entryId: string): Promise<"applied" | "skipped">;
+
+  // External effects.
+  streamAssistant(request: AssistantRequest): Promise<AssistantMessage>;
+  executeTool(prepared: PreparedToolCall): Promise<{ result: AgentToolResult; isError: boolean }>;
+  fetchDeferred(model: Model, handle: DeferredHandle): Promise<AssistantMessage>;
+  cancelDeferred(model: Model, handle: DeferredHandle): Promise<void>;
+
+  // Interception and time.
+  runHook<K extends HookName>(name: K, event: HookEvent<K>): Promise<HookResult<K>>;
+  sleep(delayMs: number): Promise<"elapsed" | "aborted">;
+}
+```
+
+规则：
+
+- 读取（`getEntry`、`findEntriesOnBranch`、上下文构建和 ID 分配）不是 effect，永不受 gate 控制。
+- **构造规则：** 过程只能收到 `fx`，绝不能直接收到 session、models、tools 或 hook runner。交给 `executeToolBatch` 的工具对象会被包装，使每次 `execute` 都经 `fx.executeTool` 路由；第 14 节回调则经 `fx.runHook`、`fx.appendRecord` 和 `fx.appendEntry` 路由。手动模式下的测试会验证：操作停驻期间没有存储写入，也没有提供商或工具调用。
+- `fx.streamAssistant` 包装第 14 节 `streamAssistant`，通过 `Models` 完成带认证分发；`transform_context`、`before_payload` 和 `after_response` 在内部经 `fx.runHook` 运行。摘要任务强制 `deferred: false`，结构操作得到延迟结果属于缺陷。
+- `fx` 会把 reject 的 `fetchDeferred` 转成 `stopReason: "error"` 的助手消息，让预期提供商失败留在结果通道中。持久写入的意外 reject 会使 Harness 故障（第 4 节）。
+
+### Lane 变更线
+
+本设计中的每个竞态都具有同一形状：先根据 lane 状态作决定，经过一次 `await`，再持久化已经过期的决定。解决方案是结构性的：每个 lane 都有一条进程内 FIFO Promise 链；每个依赖状态的决定，都在这条链上的同一作业中提交：
+
+```ts
+let tail: Promise<unknown> = Promise.resolve();
+
+function mutateLane<T>(job: () => Promise<T>): Promise<T> {
+  const result = tail.then(job);
+  tail = result.then(() => undefined, () => undefined);
+  return result;
+}
+```
+
+一个作业只做三件事：根据实时 `LaneState` 校验 → 至多一次持久写入 → 更新 `LaneState`。提供商请求、工具执行、钩子和退避绝不在作业内运行，而发生在作业之间，所以每次提交都在自己的作业内重新校验。由于作业一次只运行一个，同一 lane 上两个并发操作只可能有 `[A, B]` 或 `[B, A]` 两种历史，而且两者都有明确结果；不存在第三种交错历史。
+
+按调用方划分的作业如下：
+
+- **Lane 接口**（不受 gate 控制，直接入队）：
+  - *操作接受*——校验空闲，把待处理 `nextRun` 项捕获进 `initialMessages`，写 `operation_started`，设置 `state.operation`。两个并发接受中的后一个会看到前一个，以 `busy` 拒绝且不写入。`before_run` 在作业之前、line 之外运行，只接收 prompt。
+  - *队列接受*（`steer`、`followUp`）——校验存在活动且未中止的运行，写 `queue_enqueued`。`nextRun` 不校验，始终接受。
+  - *队列取消*（`cancelQueued`）——目标条目存在时返回 `already_consumed`；不再待处理时返回 `already_cleared`；否则写 `queue_cancelled` 并从待处理集合移除。
+  - *延迟写入接受*（lane view 写入、配置 setter）——运行打开时写 `write_deferred`；结构操作打开时等待其结束后重新进入；空闲时直接追加。
+  - *Abort*——写 `abort_requested`、设置 `aborting`、排空 `pendingSteer`/`pendingFollowUp`，并向活动 effect 的 `AbortController` 发信号。
+  - *Resume 准入*——占用 lane 唯一执行槽，不写入。
+- **过程经 `fx` 执行**（manual 模式下受 gate 控制）：
+  - `tryFinishRun`——正在中止或仍有待处理内容时不写入并返回 `"continue"`；否则写 `operation_finished`，让 lane 空闲。
+  - `consumeQueueItem`——该项仍待处理且运行未中止时追加并移除，否则返回 `"skipped"`。
+  - `applyPendingWrite`——延迟写入采用同样流程，即使正在中止也会应用。
+  - `commitRunEndFollowUp`——仅当运行仍活动且未中止时写 `queue_enqueued`，否则返回 `"dropped"`。
+  - `finishOperation`——写终态记录，除非被抢占；已有 abort 标记时非 abort 结果返回 `"continue"`，仍有延迟写入时 `"aborted"` 结果也返回 `"continue"`，让对账先应用写入。
+  - 普通 `appendEntry`/`appendRecord`/`moveLane`/`setFact`——无条件单次写入，但仍由 line 串行化。
+
+两个例子中，两种顺序都合法，除此之外没有其他可能：
+
+```text
+steer vs finish                          abort vs before_run_end follow-up
+[steer, finish]:                         [abort, commit]:
+  queue_enqueued; pendingSteer=[x]         abort_requested; queues drained
+  tryFinishRun → "continue"                commitRunEndFollowUp → "dropped"
+  run consumes the steer                   reconciliation; no record after abort
+[finish, steer]:                         [commit, abort]:
+  operation_finished; lane idle            queue_enqueued committed
+  steer → no_active_run, no write          abort drains it; payload returned
+```
+
+### 竞态目录
+
+下表是完整清单。每行给出两种合法历史及保证该顺序的作业。Tier C（第 20 节）会测试每一行的两种顺序。
+
+| # | 竞态 | 两种历史 | 机制 |
+|---|---|---|---|
+| 1 | `prompt()` 与 `prompt()` 竞争 | 一个被接受；另一个返回 `busy`，不写入 | 接受任务 |
+| 2 | `steer`/`followUp` 与运行结束竞争 | 在检查点消费 · `no_active_run` | 队列接受 + `tryFinishRun` |
+| 3 | 延迟写入与运行结束竞争 | 关闭前应用 · 空闲时直接追加 | 写入接受 + `tryFinishRun` |
+| 4 | 中止与运行结束竞争 | 执行协调，结果为 `aborted` · `no_active_operation` | 中止任务 + `tryFinishRun` |
+| 5 | 中止与队列消费竞争 | 条目已追加但不进入中止载荷 · 由中止返回并跳过 | `consumeQueueItem` + 中止清空 |
+| 6 | 中止与 `before_run_end` follow-up 竞争 | 已提交，随后由中止清空 · 被丢弃，标记之后没有内容 | `commitRunEndFollowUp` |
+| 7 | `nextRun` 与接受竞争 | 被本次运行捕获 · 属于下一次运行 | 在接受流程内捕获 |
+| 8 | 延迟写入与中止关闭竞争 | 在协调期间应用 · 在中止前应用 | `finishOperation("aborted")` 循环 |
+| 9 | 配置/树写入与接受快照竞争 | 在运行首次请求前提交 · 延迟写入 | 二者都是变更线任务；接受后读取快照 |
+| 10 | 中止与进行中的 provider/tool effect 竞争 | effect 完成 · effect 被打断 | 无法进一步规约：通过信号取消；仅 procedure 提交结果（中止路径拥有合成条目） |
+| 11 | 跨 Lane 写入 | 任意交错 | 由存储 `seq` 线性化（第 13 节）；Lane 之间不共享状态 |
+| 12 | `cancelQueued` 与消费竞争 | 先消费：`already_consumed` · 先取消：消费跳过，模型永远看不到它 | 取消任务 + `consumeQueueItem` |
+
+第 10 行是唯一无法通过排序消除的竞态：外部 effect 可能已经发生，但结果尚未返回。本设计使用第 5 节的意图记录与重放策略处理它，这和处理崩溃时完全相同。
+
+### Drive 模式
+
+`drive: "automatic"` 直接转发 `fx`，没有额外开销。`drive: "manual"` 用 gate 包装操作的 `fx`：每个方法调用都在执行前停驻，并暴露可安全 JSON 序列化的描述。
+
+```ts
+type ActionInfo =
+  | { kind: "append_entry";  entryType: Entry["type"]; entryId: string }
+  | { kind: "append_record"; recordType: LaneRecord["type"] }
+  | { kind: "move_lane"; to: string | null }
+  | { kind: "set_fact"; fact: "name" | "label" }
+  | { kind: "try_finish_run"; outcome: "completed" | "failed" }
+  | { kind: "finish_operation"; outcome: "completed" | "declined" | "failed" | "aborted" }
+  | { kind: "commit_follow_up" }
+  | { kind: "consume_queue_item"; queue: "steer" | "followUp"; entryId: string }
+  | { kind: "apply_pending_write"; entryId: string }
+  | { kind: "stream_assistant"; task: "step" | "compaction" | "branch_summary"; attempt: number }
+  | { kind: "execute_tool"; toolCallId: string; toolName: string }
+  | { kind: "fetch_deferred" | "cancel_deferred"; provider: string; id: string }
+  | { kind: "hook"; name: HookName }
+  | { kind: "sleep"; delayMs: number };
+```
+
+```ts
+class GatedEffects implements Effects {
+  private readonly queue: { info: ActionInfo; release: () => void }[] = [];
+
+  private gate<T>(info: ActionInfo, run: () => Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      this.queue.push({ info, release: () => run().then(resolve, reject) });
+      this.arrived();          // wakes a pending peekAction()
+    });
+  }
+
+  appendRecord(record: NewRecord) {
+    return this.gate({ kind: "append_record", recordType: record.type },
+                     () => this.inner.appendRecord(record));
+  }
+  // ... one wrapper per method
+}
+```
+
+Lane 上的公开控制方法（第 8 节）：
+
+- `peekAction()` 返回下一次停驻调用的描述；没有操作或操作已结束时返回 `undefined`。它没有副作用，连续调用两次会得到同一个 action。
+- `executeAction()` 只释放 `peekAction()` 所描述的停驻调用，等待该 effect 完成，再返回下一停驻 action 或 `undefined`；一次绝不会释放两个。
+- `runToCompletion()` 持续释放，直到操作结束。
+- 两个并发 driver 属于程序缺陷，在 automatic 模式调用这些方法同样如此。
+
+让测试保持确定性的语义如下：
+
+- Gate 负责串行化。并行工具批次按来源顺序发起第二阶段调用，gate 把它们分别停为 `execute_tool` action，manual 模式逐一运行。并行只是生产优化；来源有序的最终处理已固定语义，因此两种模式产生相同持久日志。
+- Lane 接口不受 gate 控制。过程停驻时，测试可调用 `steer()`、`abort()`、`session.appendMessage()`，其作业立即在 mutation line 上运行。选择在 `executeAction()` 前或后调用接口，即可构造竞态目录每一行的两种顺序。
+- 停驻时调用 `close()`：每个停驻调用以 `HarnessClosed` reject，本地操作 Promise reject，不再提交其他内容。持久状态恰好是已释放 effects 的前缀。重新打开后端再 `resume()`，执行普通第 7 节恢复；automatic 模式还会通知进行中的 effect、等待当前追加并释放 writer claim，两种模式下未结束操作都可恢复。
+
+### 实时 lane 状态
 
 ```ts
 /** In-memory state per lane. Always equal to the reduction of the lane's
-    records (section 7): live appends update it; restore recomputes it. */
+    records and own entries (section 7): live commits update it; restore
+    recomputes it. */
 interface LaneState {
   leafId: string | null;
   operation: null | {
@@ -1431,26 +1762,58 @@ interface LaneState {
     kind: "run" | "compaction" | "navigation";
     intent: OperationStarted["intent"];
     aborting: boolean;
-    attempts: number;                       // current task
-    toolBatch: null | ToolBatchState;       // calls × { started?, resultExists }
+    task: null | {                          // unfinished task: attempts newer than newest own entry
+      kind: "step" | "compaction" | "branch_summary";
+      attempts: number;
+      compactionReason?: "manual" | "threshold" | "overflow";
+    };
+    toolBatch: null | ToolBatchState;
     missingInitialMessages: ProvisionedEntry[];
     pendingSteer: ProvisionedEntry[];
     pendingFollowUp: ProvisionedEntry[];
     pendingWrites: ProvisionedEntry[];
     deferred: DeferredHandle | null;        // unredeemed handle
+    /** Newest entry this operation appended; pure predicates read it. */
+    newestOwn: null | { entryId: string; type: Entry["type"];
+                        role?: AgentMessage["role"]; stopReason?: StopReason };
     targets: { result?: boolean; summary?: boolean };   // structural ops
   };
   pendingNextRun: ProvisionedEntry[];
 }
 
-/** Append a provisioned entry unless it already exists. Recovery-safe
-    re-entry everywhere. Appends go through this lane's view. */
-async function appendIfMissing(target: ProvisionedEntry): Promise<void> {
-  if (!(await session.getEntry(target.id))) await view.append(target);
+interface ToolBatchState {
+  assistantEntryId: string;
+  calls: {                                  // original source order and ordinals
+    toolIndex: number;
+    toolCall: AgentToolCall;
+    started?: ToolStarted;
+    resultExists: boolean;
+    terminate?: boolean;                    // persisted on the result entry
+  }[];
+  truncated: boolean;                       // assistant stopReason was "length"
+  unresolved: boolean;
 }
+```
 
-// ── dispatch ────────────────────────────────────────────────────────────
+过程内部用三个异常对象传递控制流，它们都不会逃逸到调用方。`RunFailed` 把终态失败带入“排空后结束”路径；持久化延迟句柄后，`Park` 展开调用栈并挂起 lane；`Aborted` 展开到 abort path。其他任何 reject 都会使 Harness 故障。
 
+```ts
+class RunFailed { constructor(readonly error: ErrorInfo) {} }
+class Park      { constructor(readonly handle: DeferredHandle) {} }
+class Aborted   {}
+
+const newId = (): string => session.idGenerator.next();
+
+/** Recovery-safe re-entry everywhere: skip a provisioned id that already
+    exists (verify equal content; different content is corruption). */
+async function appendIfMissing(target: ProvisionedEntry): Promise<void> {
+  if (!(await session.getEntry(target.id))) await fx.appendEntry(target);
+}
+```
+
+### 分发
+
+```ts
 async function resume(): Promise<ResumeResult> {
   if (missing.tools.length || missing.models.length) return rejected("missing_identities");
   emit({ type: "run_resume", runId: op.id, recovery: true });
@@ -1463,232 +1826,369 @@ async function resume(): Promise<ResumeResult> {
 
 async function runProcedure(): Promise<RunResult> {
   try {
-    for (const m of op.missingInitialMessages) await appendIfMissing(m);  // never dropped
+    for (const m of [...op.missingInitialMessages]) await appendIfMissing(m);  // never dropped
     if (op.aborting) return await abortPath();
-    if (op.deferred) await redeemDeferred();                              // may Park again
+
+    if (op.deferred) {
+      const redeemed = await redeemDeferred();               // may throw Park, RunFailed, Aborted
+      if (hasToolCalls(redeemed)) await runToolBatch(redeemed);
+    }
     if (op.toolBatch?.unresolved) await reconcileToolBatch(op.toolBatch);
+
+    // A crash mid-task resumes that exact task before new checkpoint input
+    // is consumed (section 7). Live retry and recovery consume identically.
+    if (op.task?.kind === "step") {
+      const outcome = await stepAndTools();
+      if (outcome) return outcome;
+    } else if (op.task?.kind === "compaction") {
+      await autoCompact(requireAutoReason(op.task));         // recorded reason
+    } else if (op.task) {
+      throw new Error("Run has a branch-summary task");      // corruption
+    }
+
+    if (newestOwnMessageIsTaskError(state)) {                // terminal-failure marker (section 7)
+      return await handleRunFailed(existingFailure(state));
+    }
     return await driverLoop();
   } catch (e) {
-    return await handleRunError(e);   // RunFailed → finished failed; Park → suspended; else fault
+    return await handleRunSignal(e);
   }
 }
 
-// ── the loop ────────────────────────────────────────────────────────────
+async function handleRunSignal(e: unknown): Promise<RunResult> {
+  if (e instanceof Park)      return suspended(e.handle);    // discard procedure; lane parked
+  if (e instanceof Aborted)   return await abortPath();
+  if (e instanceof RunFailed) return await handleRunFailed(e.error);
+  throw e;                                                   // storage/defect → faulted harness
+}
+```
 
+### 主循环
+
+```ts
 async function driverLoop(): Promise<RunResult> {
   while (true) {
-    // checkpoint
-    for (const w of op.pendingWrites) await appendIfMissing(w);
-    for (const m of takeSteering()) await appendIfMissing(m);
-    if (await contextOverLimit()) await autoCompact();          // may throw RunFailed
+    // checkpoint — each consumption is a conditional mutation-line job
+    for (const w of [...op.pendingWrites])            await fx.applyPendingWrite(op.id, w.id);
+    for (const m of steeringForThisCheckpoint(op))    await fx.consumeQueueItem(op.id, "steer", m.id);
+    if (op.aborting) return await abortPath();
+    if (await contextOverLimit()) await autoCompact(pressureReason());   // may throw RunFailed
 
-    // step
-    if (needsAssistant()) {                                     // newest own entry is user/tool result
-      const assistant = await stepTask();                       // may throw RunFailed, Park
-      if (hasToolCalls(assistant) && assistant.stopReason !== "aborted") {
-        await runToolBatch(assistant);
-      }
-      continue;                                                 // fresh checkpoint
+    if (needsAssistant()) {
+      const outcome = await stepAndTools();
+      if (outcome) return outcome;
+      continue;                                              // fresh checkpoint
     }
 
-    // follow-ups
-    const followUps = takeFollowUps();
-    if (followUps.length) { for (const m of followUps) await appendIfMissing(m); continue; }
+    for (const m of followUpsForThisCheckpoint(op))   await fx.consumeQueueItem(op.id, "followUp", m.id);
+    if (needsAssistant() || hasPendingWork()) continue;
 
     // finish boundary
-    const r = await hooks.run("before_run_end", { runId: op.id, messages: runMessages() });
-    if (r?.followUp) await lane.followUp(r.followUp);
+    const r = await fx.runHook("before_run_end", { runId: op.id, messages: runMessages() });
+    if (r?.followUp) {
+      await fx.commitRunEndFollowUp(op.id, provisionUserMessage(newId(), r.followUp));
+    }
     if (hasPendingWork()) continue;
 
-    await appendRecord({ type: "operation_finished", outcome: "completed" });
-    return finished("completed");
+    const done = await fx.tryFinishRun(op.id, "completed");
+    if (done === "finished") return finished("completed");
+    // "continue": accepted input or abort won the ordering — loop
   }
 }
 
-// ── steps: streamAssistant with durability around it ────────────────────
+async function stepAndTools(): Promise<RunResult | undefined> {
+  const assistant = await stepTask();                        // may throw Park, RunFailed, Aborted
+  if (assistant.stopReason === "aborted" || op.aborting) return await abortPath();
+  if (hasToolCalls(assistant)) await runToolBatch(assistant);
+  return undefined;
+}
 
+async function handleRunFailed(error: ErrorInfo): Promise<RunResult> {
+  try {
+    // Drain accepted input. No before_run_end, no further model work
+    // unless consumed conversational input restarts the loop.
+    while (true) {
+      for (const w of [...op.pendingWrites]) await fx.applyPendingWrite(op.id, w.id);
+      let consumed = 0;
+      for (const m of steeringForThisCheckpoint(op)) {
+        if (await fx.consumeQueueItem(op.id, "steer", m.id) === "consumed") consumed++;
+      }
+      if (consumed === 0) {
+        for (const m of followUpsForThisCheckpoint(op)) {
+          if (await fx.consumeQueueItem(op.id, "followUp", m.id) === "consumed") consumed++;
+        }
+      }
+      if (op.aborting) return await abortPath();
+      if (consumed > 0) return await driverLoop();           // input clears the failure
+      const done = await fx.tryFinishRun(op.id, "failed", error);
+      if (done === "finished") return finished("failed", error);
+    }
+  } catch (e) {
+    return await handleRunSignal(e);
+  }
+}
+```
+
+`needsAssistant()`：最新自有消息是用户、steer、follow-up 或工具结果消息；但如果一个已完成工具批次的每个结果都持久化了 `terminate: true`，则该批次本身不强制进入下一步骤（第 4 节）。`hasPendingWork()`：存在待处理写入、待处理队列项，或 `needsAssistant()` 为真。
+
+### 任务
+
+失败尝试不追加任何内容；只有延迟句柄、终态消息或最终放弃错误会进入树（第 6 节重试轨迹）。
+
+```ts
 async function stepTask(): Promise<AssistantMessage> {
   while (true) {
-    const attempt = op.attempts + 1;
+    if (op.aborting) throw new Aborted();
+    const attempt = (op.task?.kind === "step" ? op.task.attempts : 0) + 1;
     if (attempt > retry.maxAttempts) {
-      await view.append(errorAssistantEntry());                 // transcript records the give-up
-      throw new RunFailed("retries_exhausted");
+      await fx.appendEntry(giveUpAssistantEntry(newId(), state));   // transcript records the give-up
+      throw new RunFailed(retriesExhausted());
     }
-    const options = await hooks.run("before_request", { model, task: "step", attempt, streamOptions });
 
-    await appendRecord({ type: "task_attempt", task: "step", attempt });
-    try {
-      const final0 = await streamAssistant(await contextMessages(), {
-        model,
-        systemPrompt: op.intent.systemPromptOverride ?? await evalSystemPrompt(),
-        tools: activeTools(),
-        transformContext: (m, s) => hooks.run("transform_context", { messages: m }, s),
-        toProviderMessages,
-        models,
-        streamOptions: {
-          ...options.streamOptions,
-          onPayload:  (p, m) => hooks.run("before_payload", { model: m, payload: p }),
-          onResponse: (r, m) => captureForAfterResponse(r),     // status/headers for after_response
-        },
-        signal: abortSignal,
-      }, emitLaneEvents);
+    const options = await fx.runHook("before_request",
+      { model: laneModel(state), task: "step", attempt, streamOptions });
+    await fx.appendRecord(taskAttempt(op.id, "step", attempt));
 
-      const final = (await hooks.run("after_response", final0))?.message ?? final0;
-      await view.append(assistantEntry(final));
-      if (final.stopReason === "deferred") {
-        emit({ type: "run_suspend", runId: op.id, deferred: final.deferred });
-        throw new Park(final.deferred);                         // unwind; lane suspends
-      }
-      if (final.stopReason === "error" && isRetryable(final)) {
-        await backoff(attempt);                                 // retry events around this
-        continue;
-      }
-      return final;                                             // incl. terminal error, aborted:
-    } catch (e) {                                               // the loop closes the run normally
-      if (e instanceof Park || e instanceof RunFailed) throw e;
-      throw new AppendFailed(e);                                // only appends throw here
+    const final = await fx.streamAssistant(assistantRequest(state, options));
+
+    if (final.stopReason === "deferred") {
+      await fx.appendEntry(assistantEntry(newId(), final));
+      emit({ type: "run_suspend", runId: op.id, deferred: final.deferred });
+      throw new Park(final.deferred);
     }
+    if (final.stopReason === "error" && isRetryable(final)) {
+      await fx.sleep(retryDelay(attempt));                   // retry events around this
+      continue;                                              // durable count already advanced
+    }
+
+    await fx.appendEntry(assistantEntry(newId(), final));
+    if (final.stopReason === "error") throw new RunFailed(messageError(final));
+    return final;                                            // stop, toolUse, length, aborted
   }
 }
+```
 
-async function redeemDeferred(): Promise<void> {
-  const stream = provider.fetchDeferred(model, op.deferred);    // effect-free; no records
-  const final = await stream.result();
-  if (final.stopReason === "deferred") throw new Park(op.deferred);   // still pending; re-suspend
-  if (final.stopReason === "error") return;                     // attempt failed; loop retries
-  await view.append(assistantEntry(final));                     // redeemed
+`summaryTask(task, reason?)` 具有相同形状：每次尝试前写 `task_attempt`（压缩任务带 `compactionReason`），执行 `before_request` 和一次非延迟请求，并受持久上限约束。它返回摘要值，由调用方追加结果条目；钩子提供摘要时不产生尝试。
+
+### 延迟兑换
+
+```ts
+async function redeemDeferred(): Promise<AssistantMessage> {
+  const final = await fx.fetchDeferred(deferredModel(state), op.deferred!);
+  if (op.aborting) throw new Aborted();
+  if (final.stopReason === "deferred") throw new Park(op.deferred!);   // pending; no write
+  if (final.stopReason === "aborted")  throw new Aborted();
+
+  await fx.appendEntry(assistantEntry(newId(), final));      // ready or terminal
+  if (final.stopReason === "error") throw new RunFailed(messageError(final));
+  return final;
 }
+```
 
-// ── tools: executeToolBatch with durability callbacks ───────────────────
+每次 `resume()` 只 fetch 一次。Pending 不写入并再次停驻。终态答案——无论直接返回还是由 reject fetch 转换——作为错误条目落盘，再通过普通排空路径令运行失败；失败前已接受的输入仍会处理（第 6 节）。
 
-/** The live path. tool_started records and result entries are written by
-    the callbacks, in source order in both execution modes. */
+### 工具
+
+实时路径使用第 14 节 `executeToolBatch`；持久化回调都经 `fx` 路由，因此 gate 与轨迹能按顺序看到每次写入：
+
+```ts
 async function runToolBatch(assistant: AssistantMessage): Promise<void> {
-  const resultIds = new Map<string, string>();                  // toolCallId → provisioned id
+  const resultIds = new Map<string, string>();               // toolCallId → provisioned id
 
-  const { messages } = await executeToolBatch(assistant, activeTools(), {
-    beforeToolCall: async (call, args, signal) => {
-      const r = await hooks.run("before_tool", { toolCallId: call.id, toolName: call.name, args });
-      return r?.block ? { block: r.block } : undefined;         // hook may also patch args
+  await executeToolBatch(assistant, gatedActiveTools(), {
+    beforeToolCall: async (call, args) => {
+      return await fx.runHook("before_tool",
+        { toolCallId: call.id, toolName: call.name, args });  // may patch args or block
     },
     onToolStart: async (call, effectiveArgs) => {
-      const resultEntryId = createEntryId();
+      const resultEntryId = newId();
       resultIds.set(call.id, resultEntryId);
-      await appendRecord({ type: "tool_started",
-        assistantEntryId: op.newestAssistantId, toolIndex: indexOf(call),
+      await fx.appendRecord(toolStarted(op.id, {
+        assistantEntryId: newestAssistantEntryId(state),
+        toolIndex: indexOf(assistant, call),
         toolCallId: call.id, toolName: call.name,
-        effectiveArgs, resultEntryId, replay: declaredReplay(call) });
+        effectiveArgs, resultEntryId,
+        replay: declaredReplay(call),
+      }));
     },
-    afterToolCall: (call, result, isError, signal) =>
-      hooks.run("after_tool", { toolCallId: call.id, toolName: call.name, ...result, isError }),
-    onToolResult: async (message) => {
+    afterToolCall: (call, result, isError) =>
+      fx.runHook("after_tool", { toolCallId: call.id, toolName: call.name, ...result, isError }),
+    onToolResult: async (message, terminate) => {
       // Blocked/invalid calls have no tool_started and no provisioned id;
       // their error result entry gets a fresh id (section 5).
-      await appendIfMissing(resultEntry(resultIds.get(message.toolCallId) ?? createEntryId(), message));
+      await appendIfMissing(resultEntry(
+        resultIds.get(message.toolCallId) ?? newId(), message, terminate));
     },
   }, { toolExecution: config.toolExecution }, emitLaneEvents, abortSignal);
-  // messages are already persisted via onToolResult; terminate feeds hasPendingWork()
 }
+```
 
-/** The recovery path: per call, at its crash site. Uses phases 2 and 3
-    directly — phase 1 already happened; its outcome is the tool_started
-    record or its absence. */
+恢复流程按来源顺序处理每个调用的崩溃位置，并保留原序号：
+
+```ts
 async function reconcileToolBatch(batch: ToolBatchState): Promise<void> {
-  for (const call of batch.calls) {                             // source order
+  if (batch.truncated) {                                     // stopReason "length": never execute
+    for (const call of batch.calls) {
+      if (!call.resultExists) await appendIfMissing(truncatedToolResult(newId(), call.toolCall));
+    }
+    return;
+  }
+
+  for (const call of batch.calls) {
     if (call.resultExists) continue;
-    if (call.started) {
+
+    if (call.started) {                                      // X3: effect outcome unknown
       if (call.started.replay === "safe" && currentDeclaration(call) === "safe") {
         const prepared = { kind: "prepared", toolCall: call.toolCall,
                            tool: toolByName(call.started.toolName),
                            args: call.started.effectiveArgs };   // persisted, not re-derived
-        const executed  = await executeToolCall(prepared, emitLaneEvents, abortSignal);
+        const executed  = await fx.executeTool(prepared);
         const finalized = await finalizeToolCall(prepared, executed, { afterToolCall }, abortSignal);
-        await appendIfMissing(resultEntry(call.started.resultEntryId, createToolResultMessage(finalized)));
+        await appendIfMissing(resultEntry(call.started.resultEntryId,
+          createToolResultMessage(finalized), finalized.result.terminate === true));
       } else {
         await appendIfMissing(syntheticResult(call.started.resultEntryId, "interrupted"));
       }
-    } else {
-      await runToolBatchForSingleCall(call);   // full path: phase 1 → record → 2 → 3
+    } else {                                                 // X1/X2: full path, original ordinal
+      await runToolBatchForSingleCall(call);
     }
   }
 }
+```
 
-// ── abort ───────────────────────────────────────────────────────────────
+### Abort
 
+`abort()` 本身是 lane 接口上的 mutation-line 作业：写标记、排空队列、发信号、完成调用。对账属于过程工作；若操作挂起且没有过程运行，`abort()` 从 abort path 启动一个过程，manual 模式让它停在第一个 action。
+
+```ts
 async function abortPath(): Promise<RunResult> {
-  if (op.deferred) await provider.cancelDeferred?.(model, op.deferred);   // best effort
-  for (const call of op.toolBatch?.calls ?? []) {
-    if (call.resultExists) continue;
-    await appendIfMissing(syntheticResult(idFor(call), call.started ? "interrupted" : "aborted"));
+  if (op.deferred) await fx.cancelDeferred(deferredModel(state), op.deferred);  // best effort:
+                                                             // rejection → telemetry, then proceed
+  while (true) {
+    for (const call of op.toolBatch?.calls ?? []) {
+      if (call.resultExists) continue;
+      await appendIfMissing(syntheticResult(idFor(call), call.started ? "interrupted" : "aborted"));
+    }
+    for (const w of [...op.pendingWrites]) await fx.applyPendingWrite(op.id, w.id);  // facts survive abort
+    if (!newestOwnMessageIsAborted(state)) await appendIfMissing(abortClosureEntry(newId(), state));
+
+    const done = await fx.finishOperation(op.id, "aborted");
+    if (done === "finished") return finished("aborted");
+    // "continue": a deferred write landed meanwhile — apply it before closing
   }
-  for (const w of op.pendingWrites) await appendIfMissing(w);   // facts survive abort
-  if (!newestOwnAssistantIsAborted()) await view.append(abortClosureEntry());
-  await appendRecord({ type: "operation_finished", outcome: "aborted" });
-  return finished("aborted");
 }
+```
 
-// ── structural operations ───────────────────────────────────────────────
+### 结构操作
 
+```ts
 async function compactionProcedure(): Promise<CompactionResult> {
   try {
-    if (!op.persisted) await appendRecord(operationStarted());
-    emit({ type: "compaction_start", runId: op.id, reason });    // re-emitted on resume
+    if (op.aborting) return await abortStructural();
     if (!op.targets.result) {
-      const hook = await hooks.run("before_compaction", { reason, preparation });
-      if (hook?.decline) {
-        await appendRecord({ type: "operation_finished", outcome: "declined" });
-        return declined();
+      let result: CompactResult | undefined;
+      if (!op.task) {          // no attempt yet: the decision hook may still run
+        const hook = await fx.runHook("before_compaction",
+          { reason: "manual", preparation, customInstructions: op.intent.customInstructions });
+        if (hook?.decline) return await finishStructural("declined");
+        result = hook?.compaction;
       }
-      const result = hook?.compaction ?? await summaryTask("compaction");   // task_attempt records
+      result ??= await summaryTask("compaction", "manual");  // durable attempts and cap
       await appendIfMissing(compactionEntry(op.intent.resultEntryId, result));
     }
-    await appendRecord({ type: "operation_finished", outcome: "completed" });
-    return completed();
-  } catch (e) { return await handleStructuralError(e); }
+    return await finishStructural("completed");
+  } catch (e) { return await handleStructuralSignal(e); }
+}
+
+/** Inside a run, at a checkpoint. Same hook, same durable attempts and cap
+    as manual compaction; no nested operation records. Exhausted retries
+    throw RunFailed — the enclosing run drains and finishes failed, without
+    before_run_end (section 11). */
+async function autoCompact(reason: "threshold" | "overflow"): Promise<void> {
+  if (!op.task) {
+    const hook = await fx.runHook("before_compaction", { reason, preparation });
+    if (hook?.decline) return;
+    if (hook?.compaction) {
+      await appendIfMissing(compactionEntry(newId(), hook.compaction));
+      return;
+    }
+  }
+  const result = await summaryTask("compaction", reason);
+  await appendIfMissing(compactionEntry(newId(), result));
 }
 
 async function navigationProcedure(): Promise<NavigationResult> {
   try {
-    if (!op.persisted) await appendRecord(operationStarted());
-    emit({ type: "navigation_start", runId: op.id, targetId });
-    let summary;
+    if (op.aborting) return await abortStructural();
+    const moved = state.leafId === op.intent.targetId;       // acceptance rejected target == source
+    let summary: SummaryValue | undefined;
+
     if (op.intent.summarize && !op.targets.summary) {
-      const hook = await hooks.run("before_navigation", { targetId, preparation });
-      if (hook?.decline) {
-        await appendRecord({ type: "operation_finished", outcome: "declined" });
-        return declined();
+      if (!moved && !op.task) {                              // decision hook: once, pre-move
+        const hook = await fx.runHook("before_navigation",
+          { targetId: op.intent.targetId, preparation });    // preparation derives from
+                                                             // intent.sourceLeafId — valid pre- and post-move
+        if (hook?.decline) return await finishStructural("declined");
+        summary = hook?.summary;
       }
-      summary = hook?.summary ?? await summaryTask("branch_summary");
-      await appendIfMissing(summaryEntry(op.intent.summaryEntryId, summary));
+      summary ??= await summaryTask("branch_summary");       // regenerates after a post-move crash
     }
-    if (op.intent.label !== undefined) await session.setLabel(targetId, op.intent.label);
-    await appendRecord({ type: "operation_finished", outcome: "completed" },
-                       { moveLane: { lane: lane.name, to: targetId } });   // atomic move
-    return completed();
-  } catch (e) { return await handleStructuralError(e); }
+
+    if (!moved) await fx.moveLane(op.intent.targetId);       // the commit point (section 6)
+    if (op.intent.summarize && !op.targets.summary) {
+      await appendIfMissing(summaryEntry(op.intent.summaryEntryId!, summary!));  // chains to the target
+    }
+    if (op.intent.label !== undefined) {
+      await fx.setFact(labelFact(op.intent.targetId, op.intent.label));          // idempotent
+    }
+    return await finishStructural("completed");
+  } catch (e) { return await handleStructuralSignal(e); }
+}
+
+async function finishStructural(outcome: "completed" | "declined") {
+  const done = await fx.finishOperation(op.id, outcome);
+  if (done === "continue") return await abortStructural();   // abort won the ordering
+  return structuralOutcome(outcome);
+}
+
+async function abortStructural() {
+  // Nothing to reconcile: structural operations own no tool batch, and
+  // lane-view writes wait for them (section 12).
+  await fx.finishOperation(op.id, "aborted");
+  return structuralOutcome("aborted");
+}
+
+async function handleStructuralSignal(e: unknown) {
+  if (e instanceof Aborted)   return await abortStructural();
+  if (e instanceof RunFailed) {
+    const done = await fx.finishOperation(op.id, "failed", e.error);
+    return done === "continue" ? await abortStructural() : structuralOutcome("failed", e.error);
+  }
+  throw e;
 }
 ```
 
 Harness 钩子与基础构件的接线关系如下：
 
-| Harness 钩子 | 基础构件中的插入点 |
+| Harness 钩子 | 插入点 |
 |---|---|
-| `transform_context` | `StreamAssistantConfig.transformContext` |
-| `before_request` | 调用 `streamAssistant` 前，用于调整流选项 |
-| `before_payload` | 流函数内部的提供商层 |
-| `after_response` | `streamAssistant` 返回后、追加条目前 |
+| `transform_context` | 在 `fx.streamAssistant` 内（`StreamAssistantConfig.transformContext`） |
+| `before_request` | 在 `fx.streamAssistant` 前执行，用于修补流选项 |
+| `before_payload` | 在流函数内部执行，属于 provider 层 |
+| `after_response` | 在流结果返回后、追加条目前执行 |
 | `before_tool` | `ToolCallbacks.beforeToolCall`（阶段 1） |
 | `after_tool` | `ToolCallbacks.afterToolCall`（阶段 3） |
-| —（记录写入） | `ToolCallbacks.onToolStart` / `onToolResult` |
+| `before_run_end` | `driverLoop` 的结束边界；结果通过 `fx.commitRunEndFollowUp` 提交 |
+| —（记录/条目写入） | `ToolCallbacks.onToolStart` / `onToolResult` 通过 `fx` 执行 |
 
 说明：
 
-- 运行中的自动压缩由 `summaryTask("compaction")` 加压缩条目构成，记录归属于当前运行，不会嵌套出新操作。
-- 代码中不存在单独的“任务中途崩溃”状态：被中断的尝试就是一条没有结果条目的尝试记录，循环会根据上限决定重试还是抛出 `RunFailed`。
-- 并行批次与崩溃位置可以组合处理：阶段 1 串行遍历期间，`tool_started` 记录按来源顺序写入，因此批次中途崩溃只会留下按来源顺序排列的记录前缀；其中部分调用可能已有结果，部分尚无结果，第 6 节表格分别适用于每个调用。
-- `stopReason: "aborted"` 的助手消息不执行工具；合成工具结果由 `abortPath()` 负责。
-- 每次真正抵达结束边界时都会触发 `before_run_end`，包括崩溃后再次抵达。因此它可能跨崩溃重复。不能重复执行的处理器需要自行持久记录标记。
-- 一项实现策略仍未决定：当提供商尚未准备好时，`resume()` 是否在 `fetchDeferred` 内等待（`wait` 选项），还是立即重新挂起。
+- 运行中的自动压缩使用该运行自己的记录，不嵌套操作。
+- 代码中没有单独的“任务中途崩溃”状态：被中断尝试就是没有结果条目的尝试，由上限检查决定重试还是 `RunFailed`。
+- 并行批次与崩溃位置可以组合：第一阶段串行遍历期间，`tool_started` 按来源顺序写入，因此批次中途崩溃只留下来源有序的记录前缀，其中部分有结果、部分没有；第 6 节表格逐调用适用。
+- `stopReason: "aborted"` 的助手消息跳过工具执行，合成结果由 `abortPath()` 负责。
+- 在导航移动与摘要条目之间崩溃会丢失内存摘要；恢复流程在同一尝试上限内重新生成。此窗口内丢失的钩子摘要会重新生成而不是再询问钩子，因为钩子的否决权在移动时已经结束。
+- 一项实现策略仍待定：提供商尚未准备好时，`resume()` 是在 `fetchDeferred` 内等待（`wait` 选项），还是立即重新停驻。
 
 ## 16. pi-ai：延迟请求
 
@@ -1743,6 +2243,10 @@ export interface ProviderStreams {
 }
 ```
 
+`Models.fetchDeferred(model, handle, options?)` 和 `Models.cancelDeferred(model, handle, options?)` 会使用正常的模型解析与认证流程（凭据存储、即将过期的 token、请求头合并）委托给这些提供商方法；Harness 绝不直接访问提供商对象。返回 `stopReason: "deferred"` 的提供商必须实现 fetch；取消只尽力而为。
+
+Fetch 的终态答案就是本次运行的最终结果：Harness 追加错误消息并令操作失败（第 6 节），绝不会自动启动替代请求。Executor 会把 reject 的 fetch Promise 转成同样的 `stopReason: "error"` 消息，使预期的提供商和认证失败留在结果通道中。提供商返回 pending 消息时，Harness 要求完整句柄与持久句柄相同；提供商不能在没有写入的情况下替换持久句柄数据，否则属于缺陷。
+
 延迟助手消息携带句柄而不是内容：投影到提供商上下文时不产生任何消息，默认 `toProviderMessages` 会将它们丢弃。
 
 ## 17. 分叉与子智能体
@@ -1759,7 +2263,7 @@ repo.create({ id?, parentSessionId? }): Promise<Session>;
 ```
 
 - 只复制条目，不复制记录和队列。分叉后的会话从空闲状态开始，各 lane 都没有未结束操作。
-- Lane：`scope: "branch"` 时，新会话只有 `main`，并位于分叉点；`scope: "tree"` 时仍待定，当前提议是原样复制全部 lane。
+- Lane：`scope: "branch"` 时，新会话只有 `main`，并位于分叉点；`scope: "tree"` 时复制每个 lane 的名称与叶指针。两种范围都不复制操作日志或队列，所以分叉后的每个 lane 都为空闲。
 - 全局事实：`scope: "tree"` 复制全部；`scope: "branch"` 始终复制名称，只复制目标条目已被复制的标签。
 - 分叉点可以是任意消息条目。即使复制末端处于工具批次中间，也仍可提示：pi-ai 的 `transformMessages` 会在构建请求时为孤立工具调用插入合成空结果。
 - 源会话不受影响；运行中执行复制时，只读取已提交前缀。
@@ -1770,6 +2274,8 @@ repo.create({ id?, parentSessionId? }): Promise<Session>;
 ## 18. 遥测
 
 这是独立于事件（公开观察）和钩子（控制）的进程内诊断通道。它与厂商无关：Pi 发出结构化 span 事件，订阅者把它们转换为 OTel、日志或指标。核心包不导入 OTel 或 Node 专用 API。机制和适配器见 `packages/agent/docs/observability.md`；其中的事件名称由本文词汇取代。
+
+上下文传播采用显式参数：遥测上下文作为普通参数从 Harness 传给过程、从过程传给 `Effects` 实现，再由 effect 传给具体工作。不使用 `AsyncLocalStorage`，也不使用全局 current-span 状态。上下文对象是进程内 capability（能力）数据，绝不持久化到记录、条目、快照、事件或延迟句柄。
 
 Span 树与执行模型一致。每个 span 携带 `lane`，并带上公开事件使用的 ID（`runId`、`stepId`、`toolCallId`），因此链路、事件和记录无需转换即可关联：
 
@@ -1794,28 +2300,103 @@ pi.session.append        entry/record type, seq
 
 1. **按 lane 注册钩子和事件。** 目前注册行为是 Harness 全局的，每个载荷携带 `lane`，处理器自行过滤。是否还需要 `lane.hooks.on(...)` 形式的作用域交付，例如只针对某个 Slack 线程的 `before_tool` 策略？全局加 lane 更通用，但会让每个有作用域的消费者重复过滤。
 2. **记录与复制。** Lane 操作日志是没有父链接的扁平序列，因为一个 lane 只有一个写者，顺序就等于因果关系。复制或合并已经分叉的会话副本需要显式因果关系——父链接或等价机制。该能力不在范围内（第 1 节），这里记录下来，明确扁平编码是一项有意识的取舍。
-3. **分叉与 lane。** `scope: "tree"` 时如何处理 lane 仍待定（第 17 节）。
-
 ## 20. 测试策略
 
-待全文端到端评审完成后补充。已确定的原则：内存后端是参考实现；等价性测试针对三个后端运行；崩溃位置测试遵循第 6 节轨迹。
+测试分三层，每层验证不同主张，不能相互替代。
+
+### Tier A——归并与恢复
+
+通过公开 `Session` API（`appendRecord`、低层 `appendEntry`）预填第 6 节某个崩溃状态的记录和条目，打开 Harness，调用 `resume()`，断言持久结果。
+
+```ts
+await session.appendRecord(opStarted("run", { originalPrompt, initialMessages: [userEntry] }));
+await session.appendEntry(userEntry, "main");
+await session.appendRecord(taskAttempt("step", 1));
+await session.appendEntry(assistantWithToolCall, "main");
+await session.appendRecord(toolStarted({ replay: "safe", resultEntryId: "result-1" }));
+// 此时持久前缀是 X3。
+
+const { harness, suspended } = await AgentHarness.create(options);
+expect(suspended).toHaveLength(1);
+expect((await harness.resume()).ok).toBe(true);
+```
+
+覆盖每个 X1–X5 工具状态、安全/禁止/声明变化的重放、批次各来源顺序位置、证明不执行的 `length` 截断批次、每个持久点前后的 abort、带或不带后续输入的终态失败标记、缺失初始消息、待处理/已取消/被 abort 杀死的队列项、延迟写入、延迟句柄的全部结果、未结束任务与跨重启尝试上限、移动后的导航状态、有效性拒绝，以及恢复中途再次崩溃。
+
+内存后端是参考实现。同一套设置还对 Memory、JSONL 和 SQLite 执行等价性测试；另有用例验证跨 lane 并发写入得到唯一递增 `seq` 和相同 `getLog()` 顺序，以及三个后端拒绝相同的非 JSON 载荷。
+
+### Tier B——写入方一致性
+
+Tier A 假设实时执行写出了正确前缀；Tier B 验证这一点。让公开 Harness 使用记录每次 entry（E）、record（R）、fact（G）和 hook（H）的插桩 `Session`，并与第 6 节轨迹逐项比较：单工具运行、重试、终态失败、工具期间 steer、结束边界顺序、步骤中延迟写入、工具期间 abort、自动/手动压缩、先移动后提交的导航，以及延迟挂起和所有 fetch 结果。它专门捕获“effect 在意图记录之前启动”这类关键回归。
+
+### Tier C——确定性交错
+
+使用真实 `AgentHarness`、faux provider（仿提供商）和真实后端运行 `drive: "manual"`。Gate 是唯一测试钩子，不存在第二套状态机。
+
+```ts
+const { harness } = await AgentHarness.create({ session, models, model, tools: [calc], drive: "manual" });
+const promptResult = harness.prompt("calculate");
+
+while ((await harness.peekAction())?.kind !== "execute_tool") await harness.executeAction();
+
+// X3：意图已持久化，effect 尚未启动
+const started = await session.findRecords({ lane: "main", type: "tool_started" });
+expect(await session.getEntry(started[0]!.resultEntryId)).toBeUndefined();
+
+expect((await harness.steer("focus on tests")).ok).toBe(true); // 对外表面不受 gate 阻塞
+await harness.runToCompletion();
+expect((await promptResult).ok).toBe(true);
+```
+
+崩溃模拟方式是在选定边界调用 `close()`，再打开同一后端并恢复。
+
+覆盖第 15 节竞态目录每一行的两种顺序、任意 action 之间注入输入、可取消 effect 停驻或运行时 abort、第 6 节每个 action 上的进程丢失，以及 automatic/manual drive 对同一脚本提供商产生相同持久日志和结果。
+
+Tier C 断言以下 gate 不变量：
+
+- `peekAction()` 无副作用，直到 `executeAction()` 前保持稳定。
+- `executeAction()` 恰好释放所见 action，不会释放后继 action。
+- 停在某 action 前会留下恰好到前一 action 为止的持久前缀。
+- 停驻期间没有存储写入，也没有提供商或工具调用。
+- 每个已接受操作恰好得到一个 `operation_finished`，除非进入挂起。
+- 追加失败只留下有效前缀，并使整个 Harness 故障。
+
+### 其他套件
+
+- 现有 `agent-loop` 与 `agent` 套件不改即可通过，这是第 14 节兼容标准。
+- 验证第 10 节事件顺序，包括提交后的 `message_end`。
+- 验证钩子注册 ID 的 `resumeData` 往返、重复 ID 拒绝、聚合顺序和 `before_tool` 关闭式失败。
+- v3 fixture 覆盖标签、会话信息、链中与文件末尾的 `leaf` 条目、旧 `firstKeptEntryId` 压缩；全部打开为规范化、空闲的 `main` lane。
 
 ## 21. 实现顺序
 
-待全文端到端评审完成后补充。
+每个阶段保持测试通过后再进入下一阶段：
+
+1. v4 `Session` 与内存存储：条目、记录、lane、事实和共享 `seq`；建立后端无关等价性套件。
+2. JSONL v4（含 v3 读取路径）与全新 SQLite（含分支缓存）；三后端等价性通过。
+3. 第 7 节归并与有效性校验；在任何实时过程存在前先完成 Tier A。
+4. 把 `agent-loop.ts` 拆成第 14 节基础构件，现有 `agent-loop`/`agent` 测试不改通过。
+5. 实现 `Effects`、lane mutation line、条件提交和 gate；无工具运行的 automatic/manual 等价。
+6. 实现运行过程：接受捕获、检查点、任务与重试、队列、延迟写入、终态失败、条件结束和 abort；逐步加入 Tier B 轨迹。
+7. 通过第 14 节回调实现工具批次、`terminate` 持久化、重放与对账；完成 Tier A/C 工具崩溃矩阵。
+8. 通过 `Models` 实现延迟提供商请求，并为 faux provider 增加 pending、ready、terminal 与 cancel 结果。
+9. 实现手动/自动压缩和先移动后提交的导航。
+10. 实现事件、钩子、快照与遥测上下文，完成 Tier C 竞态目录。
+11. 让 coding-agent 适配新的结果与会话 API，并用 faux provider 运行非 e2e 套件。
+12. 保证 `npm run check` 干净通过。
 
 ## 22. 必读材料
 
-全新的实现会话应按以下顺序阅读。本文档优先于任何旧设计；`harness.md` 是本设计的 v1 版本，与本文冲突时不得继续沿用。
+全新的实现会话应按以下顺序阅读。本文档优先于任何旧设计；`harness.md` 是本设计的 v1 版本，与本文冲突时不得继续沿用。`harness-v2-generator.md` 是第三部分的竞争方案，只用于比较，绝不能混合两者实现。
 
-1. `packages/agent/docs/harness-v2.md`——本文档。
+1. `packages/agent/docs/harness-v2-effects.md`——本文档。
 2. `packages/agent/src/agent-loop.ts`——需要拆分成第 14 节所述基础构件的循环。
 3. `packages/agent/src/agent.ts`——队列、续接、中止和结清语义，应在精神上保留。
 4. `packages/agent/src/harness/agent-harness.ts`——将被替换的 Harness。
 5. `packages/agent/src/harness/types.ts`——当前条目联合和存储契约。
 6. `packages/agent/src/harness/session/session.ts`——上下文构建、投影器和条目创建。
-7. `packages/agent/src/harness/session/jsonl-storage.ts`——v3 格式与重载。
-8. `packages/agent/src/harness/session/memory-storage.ts`——内存等价实现。
+7. `packages/agent/src/harness/session/jsonl-repo.ts`——v3 格式与重载。
+8. `packages/agent/src/harness/session/memory-repo.ts`——内存等价实现。
 9. `packages/agent/src/harness/messages.ts`——消息转换（`toProviderMessages` 默认实现）。
 10. `packages/agent/src/harness/compaction/compaction.ts`——压缩准备与拆分轮次摘要。
 11. `packages/ai/src/utils/transform-messages.ts`——孤立工具调用修复。
@@ -1825,3 +2406,4 @@ pi.session.append        entry/record type, seq
 15. `packages/storage/sqlite-node/src/sqlite/storage/branch-entries.ts`——需要泛化的分支缓存。
 16. `packages/storage/sqlite-node/src/sqlite/repo.ts`——创建、打开和分叉。
 17. `packages/coding-agent/docs/session-format.md`——v3 JSONL 兼容目标。
+18. `packages/agent/docs/observability.md`——遥测背景；上下文传播以第 18 节为准。
