@@ -1993,85 +1993,35 @@ interface SessionRepository {
 - 持久配置通过常规分支点查询从复制树中推导；`main` 位于分叉点（`scope: "branch"`）或源会话的 `main` 叶节点（`scope: "tree"`）。
 - **平台线程优先使用 ref。** 若平台线程要与频道共享同一事实来源，它应成为同一会话中的 ref（第 6 节），而不是分叉。只有确实需要**独立会话**时才分叉，例如子智能体、导出或克隆。线程究竟应成为 ref、分叉，还是以平台历史作为提示时上下文创建新会话，属于应用策略；三种方式都受支持。
 
-## 14. 会话存储
+## 14. 存储后端
 
-`Session` 是唯一表示已打开会话的对象。`SessionRepository` 借用由调用方持有的 `SessionStore`，打开 reader（读取器）并构造 `Session` 对象。最简单的内置选项是内存存储：
+后端为一个会话实现追加、读取和 finder 查询。除了需要索引的列以外，它们不了解操作、队列或恢复；Harness 条目载荷对后端是不透明的。
 
-```ts
-await using store = createInMemorySessionStore();
-const search = createScanningSessionSearch(store);
-const repository = createSessionRepository({ store, search });
-const session = await repository.create({});
-```
+所有后端都遵守以下契约：
 
-文件系统持久化使用 `createJsonlSessionStore({ fs, sessionsRoot })`，并可组合使用同一个扫描搜索。省略 `search` 合法，但此时 `repository.search()` 不会返回结果。SQLite 支持由单独的 `createSqliteSessionStore()` 提供，并应针对同一规范数据库组合 `createSqliteSessionSearch(options)`。存储离开作用域前应先排空所有会话或 Harness 操作；repository 和 session 不负责释放存储。
-
-自定义存储需要实现 `SessionStore`：
-
-```ts
-interface SessionReader<TMetadata extends SessionMetadata = SessionMetadata> {
-  readonly metadata: TMetadata;
-  readHead(): Promise<SessionHead>;
-  readEntry(id: string): Promise<SessionTreeEntry | undefined>;
-  readEntries(options?: SessionEntryCursorOptions): Promise<readonly SessionTreeEntry[]>;
-  readPathToRootOrCompaction(
-    leafId: string | null,
-  ): Promise<readonly SessionTreeEntry[]>;
-}
-
-type SessionForkSelection =
-  | { kind: "all" }
-  | { kind: "before_user_message"; entryId: string }
-  | { kind: "through_entry"; entryId: string };
-
-interface SessionStore<
-  TMetadata extends SessionMetadata = SessionMetadata,
-  TCreateOptions extends SessionCreateOptions = SessionCreateOptions,
-  TListOptions = void,
-> extends AsyncDisposable {
-  create(options: TCreateOptions): Promise<SessionReader<TMetadata>>;
-  load(metadata: TMetadata): Promise<SessionReader<TMetadata>>;
-  list(options?: TListOptions): Promise<TMetadata[]>;
-  appendEntry(metadata: TMetadata, entry: SessionTreeEntry): Promise<void>;
-  delete(metadata: TMetadata): Promise<void>;
-  fork(
-    source: TMetadata,
-    options: TCreateOptions,
-    selection: SessionForkSelection,
-  ): Promise<SessionReader<TMetadata>>;
-}
-```
-
-`create()` 和 `load()` 返回携带规范元数据的 `SessionReader`，提供 head、单条记录、范围和活动分支路径读取。reader 的生命周期归存储所有。`appendEntry()` 接收完整条目，并必须保证追加顺序和条目 ID 唯一。`SessionRepository` 把公开分叉选项转换成 `SessionForkSelection`；`fork()` 在所属存储内部校验并执行选择，让后端可以使用原生复制，而不必由 repository 先把整段历史加载到内存。
-
-释放存储后，应拒绝新操作和 reader 调用，排空已经接受的写入，并释放自己拥有的资源。存储实现不了解 Harness 操作、队列或恢复。`Session.buildContext()` 只读取活动路径；完整历史则由 `getEntries()` 以及当前仍需完整加载的派生查询按需读取，例如会话统计、标签和名称。自定义实现应通过返回 `SessionStore` 的工厂导出，不要直接导出具体类。
-
-所有存储遵循：
-
-- 会话条目和 Harness 条目共享一个由 `seq` 表示的全序追加顺序。Harness 条目和叶记录携带 `ref`，会话条目不携带；会话条目的归属由父链推导。
-- 追加 Promise 完成时即持久化，之后才发事件。
+- 会话条目与 Harness 条目共享一个由 `seq` 表示的全序追加顺序。Harness 条目和 leaf 记录携带 `ref`，会话条目不携带；归属由父链接推导。
+- 追加 Promise 完成时即已持久化，之后才发事件。
 - 每个会话内的条目 ID 唯一，并在追加时强制校验。
-- reader 方法返回不可变条目数组，调用方无法修改存储状态。
-- 非空活动叶没有指向规范条目时，`readHead()` 以 `invalid_session` 拒绝。
-- 每个**会话**只允许一个写者，由服务层保证；SQLite 自身还会拒绝并发写者。限制针对会话，不是整个存储：一个 SQLite 数据库可承载多个会话并发写入，每个会话各由唯一活动 Harness 写入；JSONL 文件目录同理。
+- 读取返回不可变快照，调用方不能修改已存状态。
+- 每个会话只有一个写者，由服务层保证；SQLite 自身还会拒绝并发写者。限制以会话为单位，不是以后端为单位：一个 SQLite 数据库就是承载多个会话的 repository，每个会话都可通过自己唯一的活动 Harness 并发写入；JSONL 文件目录同理。
 
 ### JSONL
 
-一个文件：首行为元数据头，之后按追加顺序每行一个 JSON 对象。格式 v4 新增 Harness 条目，并严格按实际顺序交错写入。
+一个文件：首行是元数据头，之后按追加顺序每行一个 JSON 对象。v4 格式新增 Harness 条目，并严格按实际追加顺序交错。
 
-- 打开时把完整文件读入内存，finder、链遍历、日志读取和恢复校验等查询都针对内存状态执行；追加在实例内串行化，每次写一行。v4 中 Harness 条目和叶记录带 `ref`；标签和名称记录是全局记录，没有 `parentId`；读取 v3 文件时，缺失字段一律视为 `main`。
-- **尾部撕裂：** 如果只有最后一行格式错误，视为写入中途崩溃，打开时截断该行并继续。该追加从未得到确认，因此不算数据丢失；其他位置的格式错误都属于损坏，打开会拒绝。
-- **确认状态不确定**（进程死在写入和确认之间）：死亡调用方未观察到完成。重新打开后，该行要么可解析并视为已提交，要么是撕裂尾部并视为未提交，不再保留歧义。
-- **v3 文件**无需修改即可加载：Harness 条目为零并恢复为空闲；`custom_message` 读取时转换为自定义消息。版本位于头行，因此不能直接向 v3 文件追加 v4 条目。首次追加前，使用同一文件系统中的临时文件加 rename 原子重写一次 v4 头，其余条目字节不变；只读打开绝不重写。
-- 持久性保证针对进程崩溃：`appendFile` 调用完成即算持久。不承诺 fsync 或断电安全；未来需要时应作为显式能力，而非隐含保证。
+- 打开时把整个文件读入内存，finder、父链遍历、日志读取和恢复校验都针对该内存状态执行。追加由实例串行化，每次一行。v4 中 Harness 条目和 leaf 记录携带 `ref`；标签/名称记录是全局事实，没有 `parentId`；v3 文件缺失的字段按 `main` 读取。
+- **尾部撕裂：** 最后一行格式错误是崩溃痕迹，表示追加死在写入中途。打开时截断并继续；该条目从未得到确认，所以没有数据丢失。其他位置的格式错误属于数据损坏，打开时拒绝。
+- **确认状态不确定：** 进程死在写入与确认之间时，死亡调用方从未看到 Promise 完成。重新打开后，该行要么能解析并视为已提交，要么是未提交的撕裂尾部，不会留下歧义。
+- **v3 文件**原样加载：没有 Harness 条目，恢复为空闲。读取时把 `custom_message` 转为自定义消息。格式版本位于头行，因此 v3 文件不能直接追加 v4；第一次追加前，会通过同文件系统内的临时文件加 rename 原子重写 v4 头，而条目字节保持不变。只读打开绝不重写。
+- 持久性以进程崩溃为边界，即 `appendFile` 调用完成。不承诺 fsync 或断电安全；如需此能力，必须显式声明。
 
 ### 内存
 
-按时间排列的记录列表加 ID 索引。追加先校验和克隆，再提交到状态；读取克隆后返回。它是契约的参考实现，等价性测试先在此运行。
+按时间排列的记录列表加 ID 索引。追加先校验、克隆，再提交到状态；读取时克隆返回。它是契约的参考实现，等价性测试先对它运行。
 
 ### SQLite
 
-会话条目继续放在 `session_entries`。Harness 条目使用独立表，因为它们不参与分支物化、统计或上下文；混入 `session_entries` 会迫使现有每条查询都排除它们：
+会话条目保留在 `session_entries`。Harness 条目使用独立表，因为它们从不参与分支物化、统计或上下文；若混入 `session_entries`，每条现有查询都要显式排除它们：
 
 ```sql
 CREATE TABLE harness_entries (
@@ -2091,20 +2041,20 @@ CREATE INDEX idx_harness_ref_type_seq ON harness_entries(session_id, ref, type, 
 CREATE INDEX idx_harness_ref_kind_seq ON harness_entries(session_id, ref, type, op_kind, seq);
 ```
 
-- `seq` 由现有每会话序列分配，跨两张表统一编号，因此 `getLog()` 是两次按 `seq` 范围扫描后的归并。`session_entries` 保持不变，不新增 ref 列；尾部归并在内存中通过链条判断会话条目归属。
-- 恢复查询都是按 ref 执行的索引查找加有界扫描：通过 `idx_harness_ref_type_seq` 找该 ref 最新操作开始/结束，通过 `idx_harness_ref_kind_seq` 找该 ref 最近运行类型开始，再通过主键读取并按 ref 过滤尾部。
-- **每个 ref 的叶状态：** 原先单一活动叶投影改为 refs 表 `(session_id, ref, leaf_id)`，由叶记录更新。旧数据库迁移为一条 `main` 记录。
-- **`branch_entries`** 物化到根节点，不再在最新压缩处截断，并按 **ref** 建立键。每个 ref 的查询只遍历自身路径：该 ref 追加时增量扩展，只有该 ref 导航时才重建。同时增加反规范化的 `entry_type`/`custom_type` 列和 `(session_id, ref, entry_type, entry_seq)` 索引。每个分支 finder 都是索引查找加正向或反向范围扫描；压缩成为查询时 `stopAtType`，而非物化边界。共享前缀的 ref 会重复保存这些行，但这只是有界的缓存成本，不增加日志成本。较少发生的分支切换重建仍是昂贵路径，后续可通过与旧路径做差优化。
-- **每次追加一个事务：** 分配 seq → 插入 → 更新投影（会话条目更新该 ref 的叶、`branch_entries`、物化统计/标签；Harness 条目不更新）→ 提交 → 发事件。内存缓存随事务一起回滚。
-- 标签和会话名称继续保存在现有投影表中；它们的记录不再是树条目（第 5 节）。这不改变存储方式，只确保它们永远不会进入 `branch_entries`。
-- **写者声明：** 每个会话一行租约（拥有者 ID + 心跳）。会话已有活动声明时 `create()` 失败；崩溃拥有者留下的过期声明可接管。这就是第 1 节所说的 SQLite 并发 Harness 拒绝机制。
-- **分叉**只复制会话条目，按 `scope: "branch"` 复制选定分支或按 `scope: "tree"` 复制全部，绝不触碰 `harness_entries`。
-- 持久读取路径中解码失败的行绝不能悄悄跳过，必须报损坏。当前 `findEntries` 会丢弃这类行，在本设计下属于缺陷。
-- 持久策略继续使用 `PRAGMA journal_mode=WAL` 和 `synchronous=FULL`。
+- `seq` 来自现有的每会话序列，并在两个表之间共同分配，因此 `getLog()` 是按 `seq` 合并两次范围扫描。`session_entries` 不变，不增加 ref 列；尾部归并在内存中解析父链归属。
+- 恢复查询按 ref 执行，全部是索引定位加有界扫描：通过 `idx_harness_ref_type_seq` 找最新的 `operation_started`/`operation_finished`，通过 `idx_harness_ref_kind_seq` 找最近一次 run 类型开始，再按 ref 过滤主键范围读取尾部。
+- **按 ref 的叶状态：** 单一活动叶投影改为 `(session_id, ref, leaf_id)` refs 表，由 leaf 记录更新。旧数据库迁移为一条 `main` 记录。
+- **`branch_entries`** 物化到根节点，不再在最新压缩处截断，并按 ref 建键；每个 ref 查询自己的路径，追加时增量扩展，只在该 ref 导航时重建。表新增反规范化的 `entry_type`/`custom_type` 列及 `(session_id, ref, entry_type, entry_seq)` 索引。分支 finder 都是一次索引定位加双向范围扫描；压缩是查询时 `stopAtType`，不是物化边界。共享前缀的 ref 会重复缓存行，但只是有界缓存成本，不增加日志成本。
+- **每次追加一个事务：** 分配 seq → 插入 → 更新投影（ref 的叶、`branch_entries`、会话条目的物化统计/标签；Harness 条目不更新）→ 提交 → 再发事件。内存缓存随事务回滚。
+- 标签和会话名称仍位于现有投影表；其记录不再是树条目（第 5 节），存储方式不变，只是不再进入 `branch_entries`。
+- **写者占用：** 每个会话一条 lease（租约）记录，含 owner ID 与 heartbeat。已有活动占用时 `create()` 失败；崩溃写者留下的过期占用可被接管。这就是第 1 节“SQLite 拒绝并发 Harness”的实现。
+- **Fork** 只复制会话条目——选定分支（`scope: "branch"`）或全部条目（`scope: "tree"`）——绝不触碰 `harness_entries`。
+- 格式错误的行绝不静默跳过；任何持久读取路径解码失败都属于数据损坏。当前 `findEntries` 丢弃此类行的行为在该设计下是缺陷。
+- 持久性策略仍是 `PRAGMA journal_mode=WAL` 与 `synchronous=FULL`。
 
 ### 追加失败
 
-任一存储追加失败都会使 Harness 进入故障状态：实例停止，进行中的调用以 `faulted` 完成，日志保留为有效前缀。SQLite 失败事务完整回滚；JSONL 的部分行成为下次打开时修复的撕裂尾部。
+任意后端追加失败都会使 Harness 故障（第 4 节）：实例停止，进行中的调用以 `faulted` 完成，日志保持为有效前缀。SQLite 失败事务会完整回滚；JSONL 的部分行会成为下次打开时修复的撕裂尾部。
 
 ## 15. 遥测
 
@@ -2343,8 +2293,8 @@ for (const r of sess.snapshot.refs) {
 7. `packages/agent/src/harness/agent-harness.ts`：本设计将替代的 Harness。
 8. `packages/agent/src/harness/types.ts`：条目联合、会话存储契约和事件/钩子类型。
 9. `packages/agent/src/harness/session/session.ts`：Session、上下文构建和条目创建。
-10. `packages/agent/src/harness/session/jsonl-store.ts`：JSONL 会话存储与 v3 文档编解码器。
-11. `packages/agent/src/harness/session/memory-store.ts`：内存会话存储。
+10. `packages/agent/src/harness/session/jsonl-storage.ts`：JSONL v3 格式与重载。
+11. `packages/agent/src/harness/session/memory-storage.ts`：内存等价实现。
 12. `packages/agent/src/harness/messages.ts`：defaultConvertToLlm 和消息辅助函数。
 12a. `packages/ai/src/utils/transform-messages.ts`：孤立工具调用修复机制，也是第 5、13 节所述相邻性保障的最后一道防线。
 13. `packages/agent/src/harness/compaction/compaction.ts`：准备、拆分轮次生成和重试。

@@ -1,17 +1,18 @@
 # Pi 从入门到二次开发：基于当前源码的完整教程
 
-<!-- tutorial-version: 1.3.0 -->
+<!-- tutorial-version: 1.4.0 -->
 
 > 本教程面向希望使用、扩展或嵌入 Pi 的中文开发者。内容以当前仓库源码为准，配合仓库中的中英文文档进行解释，而不是只复述产品介绍。
 >
-> 教程版本：`v1.3.0`
+> 教程版本：`v1.4.0`
 >
-> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0（含 `[Unreleased]` 变更），上游提交 `aa0ec808b970`，2026-08-02。
+> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0（含 `[Unreleased]` 变更），上游提交 `f0deb8dd8e96`，2026-08-03。
 
 ## 修订记录
 
 | 版本 | 日期 | 源码基线 | 修订说明 | 对应课件 |
 |---|---|---|---|---|
+| `v1.4.0` | 2026-08-03 | `f0deb8dd8e96` | 更新 Harness 会话持久化公共 API：用具体 `InMemorySessionRepository`、`JsonlSessionRepository`、`SqliteSessionRepository` 取代调用方持有 `SessionStore` 的组合方式；说明 repository 生命周期、独立搜索投影，并区分 effects/generator 两份 Harness v2 候选设计。 | [pi-course-v1.4.0.zh-CN.pptx](pi-course-v1.4.0.zh-CN.pptx) |
 | `v1.3.0` | 2026-08-02 | `aa0ec808b970` | 新增 Harness 会话的有界分支查询机制，说明查询边界、过滤、顺序与数量限制；补充 SQLite `branch_tips` 与可校验、可修复的派生分支缓存。 | [pi-course-v1.3.0.zh-CN.pptx](pi-course-v1.3.0.zh-CN.pptx) |
 | `v1.2.0` | 2026-08-01 | `4488ad55c18f` | 新增全屏 TUI 固定停靠区、布局与滚动条语义；补充 `pi-client`、新 `PiServer`、coding-agent `RemoteSession` 的远程会话链路；把 Harness 持久化模型更新为调用方持有的 `SessionStore`、`SessionRepository` 与可组合搜索。 | [pi-course-v1.2.0.zh-CN.pptx](pi-course-v1.2.0.zh-CN.pptx) |
 | `v1.1.0` | 2026-07-31 | `74caa2649f10` | 新增主屏幕/备用屏幕 TUI、Markdown 显示转换器、AgentHarness 关闭生命周期和实验性 `pi-protocol` 的架构边界；补充缺少 `finish_reason` 的提供商兼容语义，并继续明确 Harness v2 属于目标设计。 | [pi-course-v1.1.0.zh-CN.pptx](pi-course-v1.1.0.zh-CN.pptx) |
@@ -25,9 +26,9 @@
 Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 
 - 当前 `pi` CLI 的默认路径使用 `packages/coding-agent/src/core/session-manager.ts`，把会话保存为追加式 JSONL 文件。
-- `packages/agent/src/harness/` 提供更通用的 Harness（智能体运行框架）、`SessionRepository` 与 `SessionStore` 接口；`packages/storage/sqlite-node/` 提供可组合的 SQLite 会话存储与搜索实现。
+- `packages/agent/src/harness/` 提供更通用的 Harness（智能体运行框架）、`SessionRepository` 接口，以及内存与 JSONL 的具体 repository；`packages/storage/sqlite-node/` 提供 `SqliteSessionRepository` 与独立的 SQLite 搜索投影。
 - SQLite 包已经有真实代码和表结构，但当前 `pi` CLI 并没有默认改用它。因此，本教程讲 CLI 会话时以 JSONL 为准；讲 ER（实体关系）设计时，再单独说明 Harness/SQLite 的关系模型。
-- `packages/agent/docs/harness-v2.md` 描述的是下一版 Durable AgentHarness 的目标设计，包括 lane（执行通道）、持久操作日志、恢复执行和延迟请求等概念；在本教程的源码基线中，其测试策略与实现顺序仍是 TODO，现行 Harness/SQLite 代码也尚未实现这些 v2 契约。
+- `packages/agent/docs/harness-v2-effects.md` 与 `harness-v2-generator.md` 描述下一版 Durable AgentHarness 的两套候选设计，包括 lane（执行通道）、持久操作日志、恢复执行、延迟请求和确定性单步执行。两者的第一、二部分相同，第三部分分别采用受门控 effects 边界与同步 generator 状态机；文档已经给出测试策略和实现顺序，但现行 Harness/SQLite 代码仍未实现这些 v2 契约，最终也只会选择一套方案。
 - 当前 `AgentHarness.shutdown()` 是已经实现的实例关闭生命周期；它与 Harness v2 设计稿中的 `close()` 不是同一语义，不能混写。
 - `@earendil-works/pi-protocol` 已由新的 `@earendil-works/pi-client` 和 `PiServer` 会话服务接入；coding-agent 也提供了基于客户端的 `RemoteSession` 协调层。但现有 `server` CLI、旧 supervisor（监督进程）和 `pi --mode rpc` JSONL 控制面尚未被这条新链路替换，仓库也还没有默认的 coding-agent 服务端 backend（后端适配器）。
 
@@ -46,7 +47,7 @@ Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 7. 使用 SDK 或 RPC 把 Pi 嵌入自己的应用。
 8. 在主屏幕与备用屏幕 TUI 之间做选择，并编写只影响显示的 Markdown 转换器。
 9. 区分现行 RPC 与 `pi-protocol`、`PiClient`、`PiServer` 远程会话链路的职责边界。
-10. 理解 Harness 的 `SessionStore` 所有权、repository、分支查询与搜索组合方式。
+10. 理解 Harness 的具体 session repository 所有权、分支查询与独立搜索投影组合方式。
 11. 正确认识项目信任与系统隔离的边界。
 
 ## 2. Pi 是什么
@@ -294,7 +295,7 @@ flowchart TD
 | `@earendil-works/pi-tui` | 终端界面组件、共享 `TUI` 接口、主屏幕与备用屏幕渲染器 |
 | `@earendil-works/pi-protocol` | 远程会话 schema、CBOR 编解码与长度分帧；由 client/server 使用，仍属实验性协议 |
 | `@earendil-works/pi-client` | 与运行时和 transport（传输）无关的远程会话客户端、会话 lease（租约）和 Unix socket 传输 |
-| `@earendil-works/pi-storage-sqlite-node` | 面向 agent-core Harness 的 Node.js SQLite `SessionStore` 与全文搜索 |
+| `@earendil-works/pi-storage-sqlite-node` | 面向 agent-core Harness 的 Node.js `SqliteSessionRepository` 与全文搜索 |
 | `@earendil-works/pi-server` | 实验性的可组合 `PiServer` 会话服务、Unix listener（监听器）、协议适配和旧 server 能力 |
 | `@earendil-works/pi-evals` | 私有评测运行器，用指定提供商和模型运行评测 |
 
@@ -831,7 +832,7 @@ erDiagram
 
 ## 11. Harness/SQLite 物理 ER 设计
 
-`packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql` 中已经定义了真实表结构，服务于 agent-core Harness 的 `SessionStore` 接口：
+`packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql` 中已经定义了真实表结构，服务于 agent-core Harness 的 `SqliteSessionRepository`：
 
 ```mermaid
 erDiagram
@@ -897,7 +898,7 @@ erDiagram
 
 迁移脚本当前主要通过主键和索引表达关系，没有声明 SQL `FOREIGN KEY` 约束；图中的外键表示代码层面的逻辑引用。`session_entries` 还声明了 `UNIQUE(session_id, entry_seq)`，因此 `entry_seq` 只在会话内唯一，不是全表唯一。`002_branch_tips.sql` 新增的 `branch_tips` 把一个末端条目映射到一条缓存分支，并要求同一会话中的 `branch_id` 唯一。
 
-`createSqliteSessionSearch()` 会针对同一规范数据库按需创建 FTS5（全文搜索）虚拟表和同步 trigger（触发器）。搜索与持久化由两个可组合对象负责：`SessionStore` 管会话数据和资源生命周期，`SessionSearch` 只负责查询。
+`createSqliteSessionSearch()` 会针对同一规范数据库按需创建 FTS5（全文搜索）虚拟表和同步 trigger（触发器）。搜索与持久化由两个独立对象负责：`SqliteSessionRepository` 管会话数据、共享数据库连接和资源生命周期，`SessionSearch` 只负责查询投影。
 
 ### 11.1 两条存储路径如何理解
 
@@ -908,15 +909,29 @@ erDiagram
   → JSONL 文件
 
 通用 agent-core Harness
-  → SessionRepository
-  → 调用方持有的 SessionStore
-  → JSONL、内存或 sqlite-node 实现
-  → 可选的扫描搜索或 SQLite FTS 搜索
+  → InMemorySessionRepository / JsonlSessionRepository
+  → 或 sqlite-node 的 SqliteSessionRepository
+  → repository 自己持有后端资源并构造 Session
+  → 独立组合扫描搜索或 SQLite FTS 搜索
 ```
 
 除非你正在直接使用 Harness API，否则不要假定启动 `pi` 后会创建 SQLite 数据库。
 
-当前所有权边界是：store 创建或加载 `SessionReader`，repository 把 reader 包装成唯一的已打开 `Session` 对象；repository 和 session 都不会替调用方释放 store。内存和 JSONL 存储按会话键串行化操作，SQLite 存储也确保同一数据库上的会话操作顺序一致，避免追加、读取、分叉和释放互相穿插破坏线性顺序。
+当前所有权边界是：具体 repository 创建或打开底层 `SessionStorage`，再构造唯一的已打开 `Session` 对象。Repository 实现 `AsyncDisposable` 并拥有后端资源；`Session` 不单独释放 repository。内存和 JSONL repository 按会话键串行化操作，SQLite repository 通过一条共享数据库连接串行化后端操作，避免追加、读取、分叉和释放互相穿插破坏线性顺序。搜索不再挂在 repository 方法上，而是把 repository 的 `list()`/`open()` 交给 `createScanningSessionSearch()`，或针对同一 SQLite 数据库单独创建 `createSqliteSessionSearch()`。
+
+```typescript
+await using repository = new InMemorySessionRepository({
+  contextBuildOptions: { entryProjectors },
+});
+const session = await repository.create({});
+const search = createScanningSessionSearch(repository);
+
+await using sqliteRepository = new SqliteSessionRepository(options);
+const sqliteSession = await sqliteRepository.create({ cwd });
+const sqliteSearch = createSqliteSessionSearch(options);
+```
+
+JSONL 持久化同样改为 `new JsonlSessionRepository({ fs, sessionsRoot, contextBuildOptions? })`。旧的 `createSessionRepository({ store, search })`、`createInMemorySessionStore()`、`createJsonlSessionStore()` 和 `createSqliteSessionStore()` 已不再是当前公共用法。
 
 ### 11.2 有界分支查询与 SQLite 派生缓存
 
@@ -1546,7 +1561,7 @@ pi --no-extensions
 9. 默认交互模式使用 `TuiMainScreen`；`pi --ui-mode fullscreen` 启用带可滚动对话记录和固定底部停靠区的 `TuiAltScreen`。
 10. `registerMarkdownTransformer()` 只改 TUI 显示，不改会话或模型上下文。
 11. `pi-protocol` 已由实验性的 `PiClient` 和 `PiServer` 使用，但它们尚未替换现行 JSONL RPC 或旧 server CLI。
-12. Harness 的持久化由调用方持有 `SessionStore`；`SessionRepository` 负责构造 `Session` 并可组合独立搜索实现。
+12. Harness 由具体 `InMemorySessionRepository`、`JsonlSessionRepository` 或 `SqliteSessionRepository` 持有后端资源并构造 `Session`；搜索是独立投影。
 13. `findEntriesOnBranch()` 从指定条目沿父链做有界查询；SQLite 分支表是可校验、可重建的派生缓存，不是规范事实。
 14. `AgentHarness.shutdown()` 会永久关闭实例，不能用 `waitForIdle()` 或 Harness v2 的未来 `close()` 代替解释。
 15. 项目信任不是沙箱。
@@ -1565,8 +1580,8 @@ pi --no-extensions
 | RPC 名称 | 个别 SDK 文档称其为 JSON-RPC | 实际是自定义 JSONL 协议，不是 JSON-RPC 2.0 |
 | RPC 完成信号 | 个别示例在 `agent_end` 后结束 | 需要等待 `agent_settled` 才包含重试、压缩和后续消息 |
 | 扩展发现 | 文档主要写 `.ts` 与 `index.ts` | 实现也支持 `.js` 与 `index.js` |
-| Harness v2 | `harness-v2.md` 已扩充 Agent 循环基础构件、三阶段工具执行、lane、恢复和持久操作日志 | 当前仍是目标设计；`streamAssistant` 等设计接口尚未由现行 `agent-loop.ts` 导出 |
-| Harness v2 文件索引 | `harness-v2` 的英文与中文设计稿仍列出 `session-stores.test.ts` | 当前测试文件名是 `session-backends.test.ts` |
+| Harness v2 | `harness-v2-effects.md` 与 `harness-v2-generator.md` 已给出两套确定性执行候选方案、三层测试策略和实现顺序 | 当前仍是目标设计；现行 `agent-loop.ts` 与 Harness 尚未实现任一 v2 状态机 |
+| Harness v2 方案边界 | 两份设计的第一、二部分相同，第三部分分别采用 effects gate 与 generator controller | 只能择一实现，不能把两套执行机制同时描述为当前能力 |
 
 这也是本教程分别引用源码和中英文文档、并明确“当前 CLI”与“通用 Harness”边界的原因。
 
@@ -1593,8 +1608,8 @@ pi --no-extensions
 - Harness：`../packages/agent/src/harness/agent-harness.ts`
 - Harness 会话查询类型：`../packages/agent/src/harness/types.ts`
 - Harness 会话 repository：`../packages/agent/src/harness/session/repository.ts`
-- Harness 数组分支读取器：`../packages/agent/src/harness/session/array-session-reader.ts`
-- Harness JSONL/内存存储：`../packages/agent/src/harness/session/jsonl-store.ts`、`../packages/agent/src/harness/session/memory-store.ts`
+- Harness 数组会话索引：`../packages/agent/src/harness/session/array-session-index.ts`
+- Harness JSONL/内存 repository：`../packages/agent/src/harness/session/jsonl-repo.ts`、`../packages/agent/src/harness/session/memory-repo.ts`
 - 消息与停止原因类型：`../packages/ai/src/types.ts`
 - TUI 共享接口与渲染器：`../packages/tui/src/tui.ts`、`../packages/tui/src/tui-main-screen.ts`、`../packages/tui/src/tui-alt-screen.ts`
 - TUI 受约束布局：`../packages/tui/src/layout.ts`、`../packages/tui/src/components/v-stack.ts`、`../packages/tui/src/components/h-stack.ts`、`../packages/tui/src/components/scroll-view.ts`
@@ -1622,5 +1637,6 @@ pi --no-extensions
 - [RPC 模式](../packages/coding-agent/docs/rpc.zh-CN.md)
 - [安全](../packages/coding-agent/docs/security.zh-CN.md)
 - [容器化](../packages/coding-agent/docs/containerization.zh-CN.md)
-- [Harness v2 设计稿](../packages/agent/docs/harness-v2.zh-CN.md)
+- [Harness v2 effects 设计稿](../packages/agent/docs/harness-v2-effects.zh-CN.md)
+- [Harness v2 generator 设计稿](../packages/agent/docs/harness-v2-generator.zh-CN.md)
 - [实验性远程会话协议](../packages/protocol/README.zh-CN.md)
