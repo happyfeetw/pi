@@ -103,6 +103,8 @@ Pi 启动时从以下位置加载 `AGENTS.md` 或 `CLAUDE.md`：
 - 从当前工作目录逐级向上的上级目录
 - 当前目录
 
+如果某个目录包含 `AGENTS.override.md`，Pi 会加载它，而不是该目录中的 `AGENTS.md` 或 `CLAUDE.md`。其他目录的上下文文件仍会照常分层叠加。
+
 上下文文件适合记录项目约定、命令、安全规则和偏好。使用 `--no-context-files` 或 `-nc` 可禁用加载。
 
 ### 系统提示词文件
@@ -139,7 +141,7 @@ Pi 启动时从以下位置加载 `AGENTS.md` 或 `CLAUDE.md`：
 ## CLI 参考
 
 ```bash
-pi [options] [@files...] [messages...]
+pi [options] [--] [@files...] [messages...]
 ```
 
 ### 包命令
@@ -238,16 +240,18 @@ pi --no-extensions -e ./my-extension.ts
 |--------|-------------|
 | `--system-prompt <text>` | 替换默认提示词；上下文文件和技能仍会追加 |
 | `--append-system-prompt <text>` | 追加到系统提示词 |
-| `--ui-mode <mode>` | UI 模式：`regular`（默认）或实验性的 `fullscreen` |
+| `--tui-mode <mode>` | TUI 模式：`regular`（默认）或实验性的 `fullscreen` |
+| `--use-theme <name[/name]>` | 设置本次运行的初始交互主题，不修改已保存设置 |
 | `--verbose` | 强制显示详细启动信息 |
 | `-a`、`--approve` | 本次运行信任项目本地文件 |
 | `-na`、`--no-approve` | 本次运行忽略项目本地文件 |
+| `--` | 停止解析选项；其余参数作为提示词或 `@file` 输入 |
 | `-h`、`--help` | 显示帮助 |
 | `-v`、`--version` | 显示版本 |
 
-在 `fullscreen` 模式中，对话记录在终端视口内滚动，排队消息、工作状态、扩展挂件、编辑器和页脚固定在底部。鼠标或触控板会滚动指针下方的区域，键盘视口操作则始终可用。支持 Kitty 图形协议的终端（包括 Kitty 和 Ghostty）仍可显示内联图片。在 iTerm2 中，图片会显示为文本占位符，因为其内联图片协议无法在应用自行管理滚动时删除或裁剪已放置的图片。`regular` 模式使用主屏幕和终端自身的回滚历史，iTerm2 内联图片仍会正常显示。
+在 `fullscreen` 模式中，对话记录在终端视口内滚动，排队消息、工作状态、扩展挂件、编辑器和页脚固定在底部。鼠标或触控板会滚动指针下方的区域，键盘视口操作则始终可用。支持 Kitty 图形协议的终端（包括 Kitty 和 Ghostty）仍可显示内联图片。在 iTerm2 中，图片会显示为文本占位符，因为其内联图片协议无法在应用自行管理滚动时删除或裁剪已放置的图片。`regular` 模式使用主屏幕和终端自身的回滚历史，iTerm2 内联图片仍会正常显示。终端特定设置与规避方案参阅[终端配置](terminal-setup.zh-CN.md)。
 
-若要默认使用全屏模式，请在 `/settings` 中把 **UI mode** 设为 `fullscreen`。重启 Pi 后生效。
+在 `/settings` 中设置 **TUI mode**，可以立即在 `regular` 与 `fullscreen` 之间切换，并选择后续会话的默认值。**Fullscreen exit output** 决定退出全屏时打印最终对话记录，还是恢复此前屏幕且只打印会话恢复提示。
 
 ### 文件参数
 
@@ -267,6 +271,9 @@ pi "List all .ts files in src/"
 
 # Non-interactive
 pi -p "Summarize this codebase"
+
+# Prompt beginning with a dash
+pi -p -- "- Summarize these points"
 
 # Non-interactive with piped stdin
 cat README.md | pi -p "Summarize this text"

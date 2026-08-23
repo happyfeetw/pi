@@ -19,6 +19,13 @@ SDK 提供了以编程方式调用 Pi 智能体能力的接口，可用于将 Pi
 import { createAgentSession, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 
 const modelRuntime = await ModelRuntime.create();
+
+// create() restores cached catalogs but does not refresh them from pi.dev by default.
+// Opt in to a create-time network refresh and bound how long it may take:
+const refreshedRuntime = await ModelRuntime.create({
+  allowModelNetwork: true,
+  modelRefreshTimeoutMs: 15_000,
+});
 const { session } = await createAgentSession({
   sessionManager: SessionManager.inMemory(),
   modelRuntime,
@@ -402,6 +409,8 @@ const { session } = await createAgentSession({
 2. 使用设置中的默认模型
 3. 回退到第一个可用模型
 
+远端目录会持久化到本地，后续运行时无需网络请求即可恢复。默认文件为 `~/.pi/agent/models-store.json`；可用 `modelsStorePath` 选择其他位置，或注入 `modelsStore` 自行控制持久化。除非强制刷新，同一提供商的网络刷新最多每四小时一次。若要立即强制刷新，调用 `await modelRuntime.refresh({ allowNetwork: true, force: true, signal })`。设置 `PI_OFFLINE` 会禁用模型网络访问。
+
 如需与 CLI 的模型解析逻辑保持一致，请使用导出的解析辅助函数：
 
 ```typescript
@@ -452,7 +461,7 @@ for (const provider of modelRuntime.getProviders()) {
 }
 
 // Runtime API key override (not persisted to disk)
-modelRuntime.setRuntimeApiKey("anthropic", "sk-my-temp-key");
+await modelRuntime.setRuntimeApiKey("anthropic", "sk-my-temp-key");
 
 // Custom credential and model locations
 const customRuntime = await ModelRuntime.create({
@@ -468,6 +477,24 @@ const { session } = await createAgentSession({
   modelRuntime: customRuntime,
 });
 ```
+
+`login()`、`logout()`、`setRuntimeApiKey()` 和 `removeRuntimeApiKey()` 会在受影响提供商的缓存/内置目录、组合结果与可用性快照在本地一致后才结束；它们不等待远端目录变成最新。如果凭据已经提交，但本地同步失败，方法会抛出导出的 `CredentialSynchronizationError`。此时应检查其 `providerId`、`operation`、`credential` 和 `cause` 字段，不要盲目重试凭据变更。
+
+公开模型/认证操作以及 `ModelRuntime.create({ signal })` 都接受可选的中止信号；省略时不设时限。SDK 应用需要自行规定远端目录新鲜度的截止策略：
+
+```typescript
+const signal = AbortSignal.timeout(15_000);
+const result = await modelRuntime.refresh({
+  providers: ["anthropic"],
+  signal,
+});
+if (result.aborted) console.warn("Catalog refresh timed out; using cached models");
+for (const [providerId, error] of result.errors) {
+  console.warn(`Could not refresh ${providerId}:`, error);
+}
+```
+
+网络刷新失败或超时，不会撤销已经成功的凭据操作。`refresh()` 会启动新的提供商代次，因此不会排在更早但已卡住的刷新之后等待，旧代次也无法在此后发布结果。
 
 > 参见 [examples/sdk/09-api-keys-and-oauth.ts](../examples/sdk/09-api-keys-and-oauth.ts)
 
@@ -938,7 +965,7 @@ const modelRuntime = await ModelRuntime.create({
   modelsPath: "/custom/agent/models.json",
 });
 if (process.env.MY_KEY) {
-  modelRuntime.setRuntimeApiKey("anthropic", process.env.MY_KEY);
+  await modelRuntime.setRuntimeApiKey("anthropic", process.env.MY_KEY);
 }
 
 // Inline tool
@@ -1144,6 +1171,7 @@ AgentSessionRuntime
 // Auth and Models
 ModelRuntime // implements pi-ai Models and owns credential storage
 ModelRegistry // synchronous extension compatibility facade
+CredentialSynchronizationError
 resolveCliModel
 resolveModelScopeWithDiagnostics
 

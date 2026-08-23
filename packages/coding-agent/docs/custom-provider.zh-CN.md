@@ -227,7 +227,7 @@ pi.unregisterProvider("my-llm");
 | `openai-responses` | OpenAI Responses API |
 | `azure-openai-responses` | Azure OpenAI Responses API |
 | `openai-codex-responses` | OpenAI Codex Responses API |
-| `mistral-conversations` | Mistral SDK Conversations/Chat 流式接口 |
+| `mistral-conversations` | Mistral 原生 Chat Completions 流式接口 |
 | `google-generative-ai` | Google Generative AI API |
 | `google-vertex` | Google Vertex AI API |
 | `bedrock-converse-stream` | Amazon Bedrock Converse API |
@@ -331,8 +331,8 @@ pi.registerProvider("corporate-ai", {
       };
     },
 
-    async refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
-      const tokens = await refreshAccessToken(credentials.refresh);
+    async refreshToken(credentials: OAuthCredentials, signal: AbortSignal): Promise<OAuthCredentials> {
+      const tokens = await refreshAccessToken(credentials.refresh, signal);
       return {
         refresh: tokens.refreshToken ?? credentials.refresh,
         access: tokens.accessToken,
@@ -688,7 +688,7 @@ interface ProviderConfig {
   oauth?: {
     name: string;
     login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials>;
-    refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials>;
+    refreshToken(credentials: OAuthCredentials, signal: AbortSignal): Promise<OAuthCredentials>;
     getApiKey(credentials: OAuthCredentials): string;
   };
 }
@@ -751,8 +751,11 @@ interface ProviderModelConfig {
     requiresAssistantAfterToolResult?: boolean;
     requiresThinkingAsText?: boolean;
     requiresReasoningContentOnAssistantMessages?: boolean;
-    thinkingFormat?: "openai" | "openrouter" | "deepseek" | "together" | "zai" | "qwen" | "chat-template" | "qwen-chat-template" | "string-thinking" | "ant-ling";
-    chatTemplateKwargs?: Record<string, string | number | boolean | null | { "$var": "thinking.enabled" | "thinking.effort"; omitWhenOff?: boolean }>;
+    thinkingFormat?: "openai" | "openrouter" | "deepseek" | "together" | "baseten" | "zai" | "qwen" | "chat-template" | "qwen-chat-template" | "string-thinking" | "ant-ling";
+    chatTemplateKwargs?: Record<string, string | number | boolean | null | { "$var": "thinking.enabled" | "thinking.effort" | "thinking.budget"; omitWhenOff?: boolean }>;
+    chatTemplateArgs?: Record<string, string | number | boolean | null | { "$var": "thinking.enabled" | "thinking.effort" | "thinking.budget"; omitWhenOff?: boolean }>;
+    thinkingTokenBudgetField?: "thinking_token_budget" | "thinking_budget" | "thinking_budget_tokens";
+    supportsThinkingTokenBudget?: boolean;
     cacheControlFormat?: "anthropic";
     sessionAffinityFormat?: "openai" | "openai-nosession" | "openrouter";
     sendSessionAffinityHeaders?: boolean;
@@ -769,5 +772,7 @@ interface ProviderModelConfig {
 }
 ```
 
-`openrouter` 会发送 `reasoning: { effort }`。`deepseek` 会发送 `thinking: { type: "enabled" | "disabled" }`，启用思考时还会发送 `reasoning_effort`。`together` 会发送 `reasoning: { enabled }`，启用 `supportsReasoningEffort` 后还会发送 `reasoning_effort`。`qwen` 适用于 DashScope 风格的顶层 `enable_thinking`。本地 Qwen 兼容服务器如果读取 `chat_template_kwargs.enable_thinking` 并要求 `preserve_thinking`，应使用 `qwen-chat-template`。`chat-template` 用于配置 `chat_template_kwargs`，例如通过 vLLM 运行 DeepSeek V3.x 时，可配置 `chatTemplateKwargs: { "thinking": { "$var": "thinking.enabled" } }`。
+`openrouter` 会发送 `reasoning: { effort }`。`deepseek` 会发送 `thinking: { type: "enabled" | "disabled" }`，启用思考时还会发送 `reasoning_effort`。`together` 会发送 `reasoning: { enabled }`，启用 `supportsReasoningEffort` 后还会发送 `reasoning_effort`。`qwen` 适用于 DashScope 风格的顶层 `enable_thinking`。本地 Qwen 兼容服务器如果读取 `chat_template_kwargs.enable_thinking` 并要求 `preserve_thinking`，应使用 `qwen-chat-template`。`chat-template` 用于配置 `chat_template_kwargs`，例如通过 vLLM 运行 DeepSeek V3.x 时，可配置 `chatTemplateKwargs: { "thinking": { "$var": "thinking.enabled" } }`。提供商要求把开关值放在 `chat_template_args` 下、并可选支持顶层 `reasoning_effort` 时，应使用 `thinkingFormat: "baseten"` 和 `chatTemplateArgs`。
+
+`thinkingTokenBudgetField` 会把各级推理预算钳制后，作为顶层请求字段发送：vLLM 用 `thinking_token_budget`，Qwen/SGLang 用 `thinking_budget`，llama.cpp 用 `thinking_budget_tokens`。`supportsThinkingTokenBudget: true` 是 vLLM 字段名的别名。DashScope Qwen 模型上不要与 `reasoning_effort` 组合使用。
 `cacheControlFormat: "anthropic"` 会在系统提示词、最后一个工具定义，以及最后一条用户、助手或工具结果文本内容上添加 Anthropic 风格的 `cache_control` 标记。

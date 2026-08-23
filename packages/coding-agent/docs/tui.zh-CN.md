@@ -431,7 +431,7 @@ renderResult(result, options, theme, context) {
 
 | 类别 | 颜色 |
 |------|------|
-| 通用 | `text`、`accent`、`muted`、`dim` |
+| 通用 | `text`、`accent`、`muted`、`dim`、`searchMatchText` |
 | 状态 | `success`、`error`、`warning` |
 | 边框 | `border`、`borderAccent`、`borderMuted` |
 | 消息 | `userMessageText`、`customMessageText`、`customMessageLabel` |
@@ -444,7 +444,7 @@ renderResult(result, options, theme, context) {
 
 **背景色**（`theme.bg(color, text)`）：
 
-`selectedBg`、`userMessageBg`、`customMessageBg`、`toolPendingBg`、`toolSuccessBg`、`toolErrorBg`
+`selectedBg`、`searchMatchBg`、`userMessageBg`、`customMessageBg`、`toolPendingBg`、`toolSuccessBg`、`toolErrorBg`
 
 **渲染 Markdown** 时，使用 `getMarkdownTheme()`：
 

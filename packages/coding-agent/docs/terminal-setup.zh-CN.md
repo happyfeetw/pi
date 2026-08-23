@@ -2,9 +2,26 @@
 
 Pi 使用 [Kitty 键盘协议](https://sw.kovidgoyal.net/kitty/keyboard-protocol/)可靠识别修饰键。多数现代终端都支持该协议，但有些终端需要额外配置。
 
-## Kitty、iTerm2
+## Kitty
 
 无需配置即可使用。
+
+## iTerm2
+
+### 普通 TUI 模式
+
+无需配置即可使用。
+
+### 全屏 TUI 模式
+
+Pi 会接管视口，因此 iTerm2 会发送鼠标滚轮事件，而不是滚动自身的回滚缓冲区。iTerm2 默认的触控板快速滚动行为可能丢失大部分加速滚动量，导致全屏模式比普通模式滚动慢得多。
+
+如果快速滚动手势在全屏模式下一次只能移动约一行：
+
+1. 打开 **iTerm2 → Settings → Advanced**。
+2. 搜索 **Trackpad scrolls fast?**，并设为 **No**。
+
+这是 iTerm2 全局生效的规避方案，也可能改变原生触控板滚动行为。底层问题记录在 [iTerm2 issue 9619](https://gitlab.com/gnachman/iterm2/-/work_items/9619)。
 
 ## Apple Terminal
 
@@ -31,6 +48,10 @@ keybind = shift+enter=text:\n
 如果添加该映射只是为了使用 Claude Code 2.x 或更高版本，可以将其删除；但在 tmux 中使用 Claude Code 时仍需保留。
 
 Pi 默认将 `Ctrl+J` 绑定为换行的别名，因此在 tmux 中，即使通过上述映射转发，`Shift+Enter` 仍能正常换行，无需额外配置 Pi。
+
+### 全屏 TUI 模式
+
+全屏模式下链接仍可点击，但 Pi 捕获鼠标输入时，Ghostty 不会显示悬停下划线或左下角 URL 预览。在 macOS 上按住 `Shift+Command`，或在 Linux 上按住 `Shift+Ctrl`，即可使用 Ghostty 的原生链接处理。
 
 ## WezTerm
 

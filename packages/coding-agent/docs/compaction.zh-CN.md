@@ -43,13 +43,13 @@ contextTokens > contextWindow - reserveTokens
 2. **提取消息**：收集从上一个保留边界（或会话开始）到切分点之间的消息
 3. **生成摘要**：调用 LLM 按结构化格式生成摘要；存在上一次摘要时，将其作为迭代上下文
 4. **追加条目**：保存包含摘要和 `firstKeptEntryId` 的 `CompactionEntry`
-5. **重新加载**：使用摘要，加上从 `firstKeptEntryId` 开始的消息重新加载会话
+5. **重建上下文**：为下一次请求重建会话上下文，使用摘要加上从 `firstKeptEntryId` 开始的消息
 
 ```
 Before compaction:
 
   entry:  0     1     2     3      4     5     6      7      8     9
-        ┌─────┬─────┬─────┬─────┬──────┬─────┬─────┬──────┬──────┬─────┐
+        ┌─────┬─────┬─────┬──────┬─────┬─────┬──────┬──────┬─────┬─────┐
         │ hdr │ usr │ ass │ tool │ usr │ ass │ tool │ tool │ ass │ tool│
         └─────┴─────┴─────┴──────┴─────┴─────┴──────┴──────┴─────┴─────┘
                 └────────┬───────┘ └──────────────┬──────────────┘
@@ -60,7 +60,7 @@ Before compaction:
 After compaction (new entry appended):
 
   entry:  0     1     2     3      4     5     6      7      8     9     10
-        ┌─────┬─────┬─────┬─────┬──────┬─────┬─────┬──────┬──────┬─────┬─────┐
+        ┌─────┬─────┬─────┬──────┬─────┬─────┬──────┬──────┬─────┬─────┬─────┐
         │ hdr │ usr │ ass │ tool │ usr │ ass │ tool │ tool │ ass │ tool│ cmp │
         └─────┴─────┴─────┴──────┴─────┴─────┴──────┴──────┴─────┴─────┴─────┘
                └──────────┬──────┘ └──────────────────────┬───────────────────┘
@@ -174,9 +174,9 @@ Entries to summarize: B, C, D
 
 After navigation with summary:
 
-         ┌─ B ─ C ─ D ─ [summary of B,C,D]
+         ┌─ B ─ C ─ D
     A ───┤
-         └─ E ─ F (new leaf)
+         └─ E ─ F ─ [summary of B,C,D] (new leaf)
 ```
 
 ### 累积文件跟踪
@@ -349,6 +349,21 @@ pi.on("session_before_compact", async (event, ctx) => {
 ```
 
 使用其他模型的完整示例见 [custom-compaction.ts](../examples/extensions/custom-compaction.ts)。
+
+### session_compact_failed
+
+手动或自动压缩失败或中止时触发。需要把 `session_before_compact` 尝试与最终结果配对的遥测扩展可以使用此事件。
+
+```typescript
+pi.on("session_compact_failed", async (event, ctx) => {
+  const { reason, errorMessage, aborted, willRetry, fromExtension } = event;
+  // reason - "manual"（/compact）、"threshold" 或 "overflow"
+  // errorMessage - 非中止失败时存在
+  // aborted - 压缩被取消或中止时为 true
+  // willRetry - 压缩后是否会重试被中止的轮次
+  // fromExtension - 是否正在使用扩展提供的压缩内容
+});
+```
 
 ### session_before_tree
 

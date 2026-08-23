@@ -31,8 +31,8 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `defaultModel` | string | - | 默认模型 ID |
 | `defaultThinkingLevel` | string | - | `"off"`、`"minimal"`、`"low"`、`"medium"`、`"high"`、`"xhigh"`、`"max"` |
 | `hideThinkingBlock` | boolean | `false` | 隐藏输出中的推理块 |
-| `showCacheMissNotices` | boolean | `false` | 提示词缓存出现显著未命中时，在会话记录中显示通知 |
-| `thinkingBudgets` | object | - | 各推理级别的自定义 token 预算 |
+| `showCacheMissNotices` | boolean | `false` | 提示词缓存出现显著未命中，以及使用上下文压缩或分支摘要时，在会话记录中显示通知 |
+| `thinkingBudgets` | object | - | 各推理级别的自定义 token 预算。Anthropic、Google 和 Bedrock 会原生使用；OpenAI 兼容模型需配置 `compat.thinkingTokenBudgetField`（或 `supportsThinkingTokenBudget`）才会使用。 |
 
 #### thinkingBudgets
 
@@ -65,8 +65,9 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `outputPad` | number | `1` | 用户消息、助手消息和推理内容的水平内边距（0 或 1） |
 | `autocompleteMaxVisible` | number | `5` | 自动补全下拉列表最多显示的条目数（3-20） |
 | `showHardwareCursor` | boolean | `false` | TUI 为输入法定位光标时，显示终端硬件光标 |
-| `uiMode` | string | `"regular"` | 交互式 UI 模式：`"regular"` 或实验性的 `"fullscreen"`。在 `/settings` 中修改后需重启才生效；`--ui-mode` 可覆盖单次运行的设置 |
-| `fullscreenScrollbar` | string | `"auto"` | 全屏对话记录滚动条：`"auto"` 在滚动时暂时显示，`"always"` 保留最右侧一列并持续显示，`"hidden"` 则隐藏；普通 UI 模式下无效 |
+| `tuiMode` | string | `"regular"` | 交互式 TUI 模式：`"regular"` 或实验性的 `"fullscreen"`。在 `/settings` 中修改会立即生效；`--tui-mode` 可覆盖启动时的设置 |
+| `fullscreenExitOutput` | string | `"transcript"` | 全屏退出输出：`"transcript"` 打印最终对话记录和恢复提示，`"resume-hint"` 恢复原屏幕且只打印恢复提示；普通 TUI 模式下无效 |
+| `fullscreenScrollbar` | string | `"auto"` | 全屏对话记录滚动条：`"auto"` 在滚动时暂时显示，`"always"` 保留最右侧一列并持续显示，`"hidden"` 则隐藏；普通 TUI 模式下无效 |
 
 在 VS Code 中，应加入 `--wait`，让 Pi 等待编辑器退出后再继续：
 
@@ -180,7 +181,7 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `terminal.showImages` | boolean | `true` | 在终端支持时显示图片 |
 | `terminal.imageWidthCells` | number | `60` | 内联图片的首选终端单元格宽度 |
 | `terminal.clearOnShrink` | boolean | `false` | 内容缩短时清除空行（可能引起闪烁） |
-| `images.autoResize` | boolean | `true` | 将图片尺寸缩小到最多 2000×2000 |
+| `images.autoResize` | boolean | `true` | 将图片尺寸缩小到最多 2000×2000；适用于 `@file` 附件、`read`，以及工具返回的图片 |
 | `images.blockImages` | boolean | `false` | 阻止向 LLM 发送任何图片 |
 
 ### Shell
@@ -191,6 +192,20 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `shellCommandPrefix` | string | - | 每条 bash 命令的前缀（例如 `"shopt -s expand_aliases"`） |
 | `npmCommand` | string[] | - | npm 包查找和安装操作使用的命令 argv（例如 `["mise", "exec", "node@20", "--", "npm"]`） |
 
+JSON 中的 Windows 路径必须使用正斜杠或转义后的反斜杠：
+
+```json
+{
+  "shellPath": "C:/Program Files/Git/bin/bash.exe"
+}
+```
+
+```json
+{
+  "shellPath": "C:\\Program Files\\Git\\bin\\bash.exe"
+}
+```
+
 ```json
 {
   "npmCommand": ["mise", "exec", "node@20", "--", "npm"]
@@ -198,6 +213,22 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 ```
 
 所有 npm 包管理操作都会使用 `npmCommand`，包括安装、卸载，以及 Git 包内的依赖安装。用户级 npm 包安装到 `~/.pi/agent/npm/`；项目级 npm 包安装到 `.pi/npm/`。数组内容应与进程实际启动时的 argv 完全一致。配置 `npmCommand` 后，Git 包的依赖安装会使用普通的 `install`，避免向包装命令或其他包管理器传入 npm 专用参数。
+
+### 工具
+
+| 设置 | 类型 | 默认值 | 说明 |
+|---------|------|---------|-------------|
+| `defaultTools` | string[] | - | 初始启用的内置工具；省略时使用 Pi 的标准默认值 |
+
+`defaultTools` 选择启动时启用的内置工具。扩展和 SDK 的自定义工具仍保持启用：
+
+```json
+{
+  "defaultTools": ["bash", "edit", "write"]
+}
+```
+
+空数组表示不启用任何内置工具，但仍保留扩展和 SDK 自定义工具。`--tools` 会改用全部工具的严格允许列表，`--no-tools` 禁用全部工具，`--no-builtin-tools` 禁用内置默认工具，`--exclude-tools` 则过滤最终列表。项目级 `defaultTools` 数组会替换全局数组。
 
 ### 会话
 
@@ -228,6 +259,7 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | 设置 | 类型 | 默认值 | 说明 |
 |---------|------|---------|-------------|
 | `markdown.codeBlockIndent` | string | `"  "` | 代码块缩进 |
+| `markdown.mermaid` | string | `"streaming"` | Mermaid 渲染模式：`"off"`、`"final"` 或 `"streaming"` |
 
 ### 资源
 
