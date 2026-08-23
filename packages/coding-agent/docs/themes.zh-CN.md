@@ -39,6 +39,22 @@ Pi 从以下位置加载主题：
 
 首次运行时，Pi 会检测终端背景，并默认选择 `dark` 或 `light`。
 
+### 初始主题
+
+启动交互式运行时，可以指定主题而不修改已保存设置：
+
+```bash
+pi --use-theme light
+```
+
+若要跟随终端外观，可使用 `lightTheme/darkTheme` 语法：
+
+```bash
+pi --use-theme light/dark
+```
+
+CLI 参数只决定本次运行的初始主题。之后在 `/settings` 中选择其他主题时，仍会立即应用并照常保存。
+
 ## 创建自定义主题
 
 1. 创建主题文件：
@@ -72,6 +88,8 @@ vim ~/.pi/agent/themes/my-theme.json
     "thinkingText": "secondary",
     "selectedBg": "#2d2d30",
     "scrollbarThumb": "#555566",
+    "searchMatchBg": "#2d2d30",
+    "searchMatchText": "",
     "userMessageBg": "#2d2d30",
     "userMessageText": "",
     "customMessageBg": "#2d2d30",
@@ -141,13 +159,13 @@ vim ~/.pi/agent/themes/my-theme.json
 
 - `name` 必填，必须唯一，且不能包含 `/`。
 - `vars` 可选。可以在这里定义可复用颜色，再从 `colors` 中引用。
-- `colors` 必须定义全部 51 个必填 token。`thinkingMax` 可选，省略时回退到 `thinkingXhigh`；`scrollbarThumb` 也可选，省略时回退到 `selectedBg`。
+- `colors` 必须定义全部 51 个必填 token。`thinkingMax`、`scrollbarThumb` 和两个搜索高亮 token 均可选，并采用下文列出的回退值。
 
 `$schema` 字段用于启用编辑器自动补全和校验。
 
 ## 颜色 token
 
-每个主题都必须定义全部 51 个必填颜色 token。为了兼容已有主题，`thinkingMax` 和 `scrollbarThumb` 是可选项；省略时分别使用 `thinkingXhigh` 和 `selectedBg`。
+每个主题都必须定义全部 51 个必填颜色 token。为兼容已有主题，可选项采用以下回退规则：`thinkingMax` 回退到 `thinkingXhigh`，`scrollbarThumb` 和 `searchMatchBg` 回退到 `selectedBg`，`searchMatchText` 回退到 `text`。普通搜索匹配会用 `searchMatchText` 作为前景、`searchMatchBg` 作为背景并加下划线；当前匹配则交换这组前景与背景，并使用粗体。
 
 ### 核心 UI（11 种颜色）
 
@@ -165,12 +183,14 @@ vim ~/.pi/agent/themes/my-theme.json
 | `text` | 默认文字（通常为 `""`） |
 | `thinkingText` | 推理块文字 |
 
-### 背景与内容（11 个必填、1 个可选）
+### 背景与内容（11 个必填、3 个可选）
 
 | Token | 用途 |
 |-------|---------|
 | `selectedBg` | 选中行背景 |
 | `scrollbarThumb` | 全屏滚动条滑块背景；可选，默认回退到 `selectedBg` |
+| `searchMatchBg` | 对话记录搜索匹配背景及当前匹配文字；可选，回退到 `selectedBg` |
+| `searchMatchText` | 对话记录搜索匹配文字及当前匹配背景；可选，回退到 `text` |
 | `userMessageBg` | 用户消息背景 |
 | `userMessageText` | 用户消息文字 |
 | `customMessageBg` | 扩展消息背景 |

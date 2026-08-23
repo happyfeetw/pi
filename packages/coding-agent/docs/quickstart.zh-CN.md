@@ -100,6 +100,8 @@ Pi 会加载：
 - `~/.pi/agent/AGENTS.md` 中的全局说明
 - 上级目录和当前目录中的 `AGENTS.md` 或 `CLAUDE.md`
 
+如果某个目录包含 `AGENTS.override.md`，Pi 会加载它，而不是同目录下的 `AGENTS.md` 或 `CLAUDE.md`。
+
 修改上下文文件后，请重启 Pi 或运行 `/reload`。
 
 ## 常用操作

@@ -1,17 +1,18 @@
 # Pi 从入门到二次开发：基于当前源码的完整教程
 
-<!-- tutorial-version: 1.4.0 -->
+<!-- tutorial-version: 2.0.0 -->
 
 > 本教程面向希望使用、扩展或嵌入 Pi 的中文开发者。内容以当前仓库源码为准，配合仓库中的中英文文档进行解释，而不是只复述产品介绍。
 >
-> 教程版本：`v1.4.0`
+> 教程版本：`v2.0.0`
 >
-> 源码审校基线：`@earendil-works/pi-coding-agent` 0.83.0（含 `[Unreleased]` 变更），上游提交 `f0deb8dd8e96`，2026-08-03。
+> 源码审校基线：最新 `[Unreleased]`，上游提交 `a1f955e9f47fd3379b44f4aace65ab916c80519a`，2026-08-23。
 
 ## 修订记录
 
 | 版本 | 日期 | 源码基线 | 修订说明 | 对应课件 |
 |---|---|---|---|---|
+| `v2.0.0` | 2026-08-23 | `a1f955e9f47f` | 重大认知模型更新：Harness 已从两份候选设计收敛为可恢复实现规范，以不可变 entry、可变 register、用量账本、lane、总量 `op.state` 和 effect sandwich 为核心；补充独立会话搜索、类型化遥测、模型目录缓存/刷新、TUI 全文搜索与 Mermaid 渲染，并同步协议 v1 与传输层认证边界。 | [pi-course-v2.0.0.zh-CN.pptx](pi-course-v2.0.0.zh-CN.pptx) |
 | `v1.4.0` | 2026-08-03 | `f0deb8dd8e96` | 更新 Harness 会话持久化公共 API：用具体 `InMemorySessionRepository`、`JsonlSessionRepository`、`SqliteSessionRepository` 取代调用方持有 `SessionStore` 的组合方式；说明 repository 生命周期、独立搜索投影，并区分 effects/generator 两份 Harness v2 候选设计。 | [pi-course-v1.4.0.zh-CN.pptx](pi-course-v1.4.0.zh-CN.pptx) |
 | `v1.3.0` | 2026-08-02 | `aa0ec808b970` | 新增 Harness 会话的有界分支查询机制，说明查询边界、过滤、顺序与数量限制；补充 SQLite `branch_tips` 与可校验、可修复的派生分支缓存。 | [pi-course-v1.3.0.zh-CN.pptx](pi-course-v1.3.0.zh-CN.pptx) |
 | `v1.2.0` | 2026-08-01 | `4488ad55c18f` | 新增全屏 TUI 固定停靠区、布局与滚动条语义；补充 `pi-client`、新 `PiServer`、coding-agent `RemoteSession` 的远程会话链路；把 Harness 持久化模型更新为调用方持有的 `SessionStore`、`SessionRepository` 与可组合搜索。 | [pi-course-v1.2.0.zh-CN.pptx](pi-course-v1.2.0.zh-CN.pptx) |
@@ -26,11 +27,11 @@
 Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 
 - 当前 `pi` CLI 的默认路径使用 `packages/coding-agent/src/core/session-manager.ts`，把会话保存为追加式 JSONL 文件。
-- `packages/agent/src/harness/` 提供更通用的 Harness（智能体运行框架）、`SessionRepository` 接口，以及内存与 JSONL 的具体 repository；`packages/storage/sqlite-node/` 提供 `SqliteSessionRepository` 与独立的 SQLite 搜索投影。
+- `packages/agent/src/harness/` 提供更通用、可恢复的 Harness（智能体运行框架），其 `SessionRepo`/`Session`/`Storage` 模型由内存与 JSONL 后端实现；`packages/session-backends/sqlite-node/` 提供 Node SQLite 后端与独立 FTS（全文搜索）。
 - SQLite 包已经有真实代码和表结构，但当前 `pi` CLI 并没有默认改用它。因此，本教程讲 CLI 会话时以 JSONL 为准；讲 ER（实体关系）设计时，再单独说明 Harness/SQLite 的关系模型。
-- `packages/agent/docs/harness-v2-effects.md` 与 `harness-v2-generator.md` 描述下一版 Durable AgentHarness 的两套候选设计，包括 lane（执行通道）、持久操作日志、恢复执行、延迟请求和确定性单步执行。两者的第一、二部分相同，第三部分分别采用受门控 effects 边界与同步 generator 状态机；文档已经给出测试策略和实现顺序，但现行 Harness/SQLite 代码仍未实现这些 v2 契约，最终也只会选择一套方案。
-- 当前 `AgentHarness.shutdown()` 是已经实现的实例关闭生命周期；它与 Harness v2 设计稿中的 `close()` 不是同一语义，不能混写。
-- `@earendil-works/pi-protocol` 已由新的 `@earendil-works/pi-client` 和 `PiServer` 会话服务接入；coding-agent 也提供了基于客户端的 `RemoteSession` 协调层。但现有 `server` CLI、旧 supervisor（监督进程）和 `pi --mode rpc` JSONL 控制面尚未被这条新链路替换，仓库也还没有默认的 coding-agent 服务端 backend（后端适配器）。
+- 原来的两份 Harness v2 候选稿已经删除，当前权威文档是 `packages/agent/docs/harness.md`。它采用 lane（执行通道）、不可变 entry、可变 register、追加式用量账本、总量 `op.state` 程序计数器和 effect sandwich（效果三明治）；`AgentHarness.close()` 会把未完成操作保留为可恢复状态，而不是伪造完成。
+- `@earendil-works/pi-telemetry` 提供厂商中立的显式遥测上下文、类型化 schema、空操作与内存参考适配器；Harness 和 AI 请求的公开 span 词汇由 agent-core 持有。
+- `@earendil-works/pi-protocol` 已由 `@earendil-works/pi-client` 和 `PiServer` 接入。协议当前为 v1，`hello` 只协商版本；认证必须由 transport（传输层）在交换协议字节之前完成。现行 `pi --mode rpc` JSONL 控制面仍是独立接口。
 
 这一区分很重要。把 Harness 设计稿或 SQLite 表结构直接描述成当前 CLI 的默认持久化机制，会与实际代码不符。
 
@@ -47,8 +48,9 @@ Pi 仓库里同时存在两套相关但不完全相同的会话抽象：
 7. 使用 SDK 或 RPC 把 Pi 嵌入自己的应用。
 8. 在主屏幕与备用屏幕 TUI 之间做选择，并编写只影响显示的 Markdown 转换器。
 9. 区分现行 RPC 与 `pi-protocol`、`PiClient`、`PiServer` 远程会话链路的职责边界。
-10. 理解 Harness 的具体 session repository 所有权、分支查询与独立搜索投影组合方式。
-11. 正确认识项目信任与系统隔离的边界。
+10. 理解 Harness 的三存储模型、lane、持久操作状态、恢复与 effect sandwich。
+11. 理解独立搜索投影与显式类型化遥测的边界。
+12. 正确认识项目信任与系统隔离的边界。
 
 ## 2. Pi 是什么
 
@@ -212,14 +214,16 @@ pi
 `TuiMainScreen` 在终端主缓冲区中做差量更新，并保留终端自身的 scrollback（回滚历史）。需要由 Pi 管理固定高度视口时，可以显式启用实验性的全屏模式：
 
 ```bash
-pi --ui-mode fullscreen
+pi --tui-mode fullscreen
 ```
 
-`--alt` 仍作为兼容别名解析为 `fullscreen`，但公开帮助和文档以 `--ui-mode` 为准。也可以在 `/settings` 中把 `uiMode` 设为 `fullscreen`，重启后生效。
+也可以在 `/settings` 中把 `tuiMode` 设为 `fullscreen`，并立即切换；`fullscreenExitOutput` 决定退出时打印完整 transcript（对话记录），还是恢复原屏幕且只打印恢复提示。
 
 `TuiAltScreen` 进入终端备用缓冲区，把 header、已加载资源和消息组成可滚动的对话记录；排队消息、工作状态、扩展挂件、编辑器和页脚组成固定在底部的 dock（停靠区）。它支持鼠标滚轮或触控板、可配置的翻页与消息标记跳转、OSC 8 链接点击、边缘自动滚动选择，以及拖动选择后通过 OSC 52 复制。流式输出到达底部时会自动跟随；用户向上滚动后，新增内容不会抢走当前视口。退出时 Pi 会恢复主缓冲区，并打印完整的最终文档。
 
-全屏滚动条由 `fullscreenScrollbar` 控制：`auto` 在滚动时暂时显示，`always` 保留最右侧一列并持续显示，`hidden` 隐藏。主题可选的 `scrollbarThumb` 颜色没有配置时回退到 `selectedBg`。
+全屏滚动条由 `fullscreenScrollbar` 控制：`auto` 在滚动时暂时显示，`always` 保留最右侧一列并持续显示，`hidden` 隐藏。`Ctrl+Shift+F` 可搜索已渲染 transcript；主题的 `searchMatchBg`、`searchMatchText` 和 `scrollbarThumb` 都有兼容回退值。
+
+Markdown 的 Mermaid 图可通过 `markdown.mermaid` 设为 `off`、`final` 或 `streaming`；`streaming` 会在内容生成期间持续更新图表，`final` 只在代码块完成后渲染。
 
 两种模式有一个图片兼容边界：
 
@@ -270,7 +274,7 @@ flowchart TD
     L --> M[AgentSessionRuntime]
     M --> N{运行模式}
     N -- interactive --> O[InteractiveMode]
-    O --> O1{uiMode=fullscreen?}
+    O --> O1{tuiMode=fullscreen?}
     O1 -- 否 --> O2[TuiMainScreen]
     O1 -- 是 --> O3[TuiAltScreen + constrained layout]
     N -- print/json --> P[runPrintMode]
@@ -281,7 +285,7 @@ flowchart TD
 
 1. 恢复其他目录中的会话时，最终 `cwd` 以会话为准，因此项目设置、模型注册和资源加载也要重新按该目录创建。
 2. 项目信任完成前，只允许用户级、全局和 CLI `-e` 指定的扩展参与；项目扩展不能先于信任判定运行。
-3. `--ui-mode fullscreen` 只改变完整交互模式的 TUI 渲染器与组件布局；打印、JSON、RPC、配置选择器和启动前 UI 不会因此切换协议或状态模型。
+3. `--tui-mode fullscreen` 只改变完整交互模式的 TUI 渲染器与组件布局；打印、JSON、RPC、配置选择器和启动前 UI 不会因此切换协议或状态模型。
 
 ## 6. 单体仓库架构
 
@@ -295,7 +299,8 @@ flowchart TD
 | `@earendil-works/pi-tui` | 终端界面组件、共享 `TUI` 接口、主屏幕与备用屏幕渲染器 |
 | `@earendil-works/pi-protocol` | 远程会话 schema、CBOR 编解码与长度分帧；由 client/server 使用，仍属实验性协议 |
 | `@earendil-works/pi-client` | 与运行时和 transport（传输）无关的远程会话客户端、会话 lease（租约）和 Unix socket 传输 |
-| `@earendil-works/pi-storage-sqlite-node` | 面向 agent-core Harness 的 Node.js `SqliteSessionRepository` 与全文搜索 |
+| `@earendil-works/pi-session-backend-sqlite-node` | 面向 agent-core Harness 的 Node `node:sqlite` 后端、迁移、物化视图与可选 FTS |
+| `@earendil-works/pi-telemetry` | 厂商中立的显式遥测上下文、类型化 schema、空操作与内存参考适配器 |
 | `@earendil-works/pi-server` | 实验性的可组合 `PiServer` 会话服务、Unix listener（监听器）、协议适配和旧 server 能力 |
 | `@earendil-works/pi-evals` | 私有评测运行器，用指定提供商和模型运行评测 |
 
@@ -386,7 +391,7 @@ flowchart LR
     Core["@earendil-works/pi-agent-core"]
     AI["@earendil-works/pi-ai"]
     TUI["@earendil-works/pi-tui"]
-    Store["@earendil-works/pi-storage-sqlite-node"]
+    Store["@earendil-works/pi-session-backend-sqlite-node"]
     Protocol["@earendil-works/pi-protocol<br/>实验性协议"]
     Client["@earendil-works/pi-client<br/>实验性客户端"]
     Server["@earendil-works/pi-server<br/>实验性"]
@@ -830,151 +835,74 @@ erDiagram
 
 工具调用本身内嵌在最终 `AssistantMessage` 中，工具结果则作为独立的 `ToolResultMessage` 条目保存，并用 `toolCallId` 逻辑关联。`tool_execution_start`、`tool_execution_update` 和 `tool_execution_end` 是运行期事件，不会分别成为 JSONL 实体。
 
-## 11. Harness/SQLite 物理 ER 设计
+## 11. Durable Harness 的三存储、lane 与恢复模型
 
-`packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql` 中已经定义了真实表结构，服务于 agent-core Harness 的 `SqliteSessionRepository`：
-
-```mermaid
-erDiagram
-    SESSIONS {
-        string id PK
-        string created_at
-        string cwd
-        string parent_session_id
-        json metadata
-        string active_leaf_id
-    }
-
-    SESSION_ENTRIES {
-        string session_id PK, FK
-        string id PK
-        int entry_seq
-        string parent_id
-        string type
-        string timestamp
-        json payload
-    }
-
-    SESSION_SEQUENCES {
-        string session_id PK, FK
-        int next_seq
-    }
-
-    BRANCH_ENTRIES {
-        string session_id PK, FK
-        string branch_id PK
-        string entry_id PK, FK
-        int entry_seq
-    }
-
-    BRANCH_TIPS {
-        string session_id PK, FK
-        string tip_id PK, FK
-        string branch_id UK
-    }
-
-    SESSION_MATERIALIZED {
-        string session_id PK, FK
-        json payload
-    }
-
-    ENTRY_MATERIALIZED {
-        string session_id PK, FK
-        int entry_seq PK
-        string type PK
-        json payload
-    }
-
-    SESSIONS ||--o{ SESSION_ENTRIES : contains
-    SESSIONS ||--|| SESSION_SEQUENCES : allocates
-    SESSIONS ||--o{ BRANCH_ENTRIES : indexes
-    SESSIONS ||--o{ BRANCH_TIPS : indexes
-    SESSION_ENTRIES ||--o{ BRANCH_ENTRIES : included_in
-    SESSION_ENTRIES ||--o{ BRANCH_TIPS : points_to_tip
-    BRANCH_TIPS ||--|{ BRANCH_ENTRIES : identifies_path
-    SESSIONS ||--o| SESSION_MATERIALIZED : caches
-    SESSION_ENTRIES ||--o{ ENTRY_MATERIALIZED : materializes
-```
-
-迁移脚本当前主要通过主键和索引表达关系，没有声明 SQL `FOREIGN KEY` 约束；图中的外键表示代码层面的逻辑引用。`session_entries` 还声明了 `UNIQUE(session_id, entry_seq)`，因此 `entry_seq` 只在会话内唯一，不是全表唯一。`002_branch_tips.sql` 新增的 `branch_tips` 把一个末端条目映射到一条缓存分支，并要求同一会话中的 `branch_id` 唯一。
-
-`createSqliteSessionSearch()` 会针对同一规范数据库按需创建 FTS5（全文搜索）虚拟表和同步 trigger（触发器）。搜索与持久化由两个独立对象负责：`SqliteSessionRepository` 管会话数据、共享数据库连接和资源生命周期，`SessionSearch` 只负责查询投影。
-
-### 11.1 两条存储路径如何理解
+当前 `packages/agent/docs/harness.md` 已不再是候选设计稿，而是现行实现规范。最重要的变化不是“把 JSONL 换成 SQLite”，而是把对话事实、当前状态和成本历史分开：
 
 ```text
-当前 pi CLI
-  → coding-agent AgentSession
-  → coding-agent SessionManager
-  → JSONL 文件
-
-通用 agent-core Harness
-  → InMemorySessionRepository / JsonlSessionRepository
-  → 或 sqlite-node 的 SqliteSessionRepository
-  → repository 自己持有后端资源并构造 Session
-  → 独立组合扫描搜索或 SQLite FTS 搜索
+entries        不可变的对话树，只写一次
+registers      可覆盖或删除的当前状态
+usage ledger   只追加的 token/费用行
 ```
 
-除非你正在直接使用 Harness API，否则不要假定启动 `pi` 后会创建 SQLite 数据库。
+`entries` 的每一行同时包含 `parentId` 和完整载荷；`registers` 保存 fact、lane 当前值，以及恢复所需的 `op.meta`、`op.state`、`pending.entry`；账本独立于当前分支，因此导航不会改写历史费用。分支索引、FTS 和统计都是可重建投影，不能反过来成为权威状态。
 
-当前所有权边界是：具体 repository 创建或打开底层 `SessionStorage`，再构造唯一的已打开 `Session` 对象。Repository 实现 `AsyncDisposable` 并拥有后端资源；`Session` 不单独释放 repository。内存和 JSONL repository 按会话键串行化操作，SQLite repository 通过一条共享数据库连接串行化后端操作，避免追加、读取、分叉和释放互相穿插破坏线性顺序。搜索不再挂在 repository 方法上，而是把 repository 的 `list()`/`open()` 交给 `createScanningSessionSearch()`，或针对同一 SQLite 数据库单独创建 `createSqliteSessionSearch()`。
+### 11.1 Lane 不是旧版 ref，也不是多写者
 
-```typescript
-await using repository = new InMemorySessionRepository({
-  contextBuildOptions: { entryProjectors },
-});
-const session = await repository.create({});
-const search = createScanningSessionSearch(repository);
+每个会话都有 `main`，也可以创建额外 lane 表示 Slack 线程、子智能体或其他并行工作。一个 lane 持有：
 
-await using sqliteRepository = new SqliteSessionRepository(options);
-const sqliteSession = await sqliteRepository.create({ cwd });
-const sqliteSearch = createSqliteSessionSearch(options);
+- `lane.leaf/{name}`：当前叶节点；
+- `lane.config/{name}`：完整模型、思考级别和活动工具配置；
+- `lane.state/{name}`：当前操作 ID 与空闲队列；
+- `lane.lastResult/{name}`：最近一次已结束操作的结果。
+
+每个 lane 同时最多一个操作，不同 lane 可以共享历史并并行运行；整个会话仍只有一个 fenced writer（带隔离令牌的写者）。Lane 解决的是单写者内部的并行对话，不是让多个进程同时写同一会话。
+
+### 11.2 总量 `op.state` 与 effect sandwich
+
+一次 run、manual compaction 或 navigation 都是持久 operation。`op.meta` 只写一次；每个状态转换都用下一份完整状态覆盖 `op.state/{operationId}`。恢复时无需重放编排日志，只需读取这一份“程序计数器”并按状态分派。
+
+提供商请求和真实工具调用使用 effect sandwich：
+
+```text
+事务 1：提交“将要执行 X”，并预留响应、用量或工具结果 ID
+外部效果：真正请求模型或执行工具
+事务 2：提交完整输出、用量、叶节点和下一份 op.state
 ```
 
-JSONL 持久化同样改为 `new JsonlSessionRepository({ fs, sessionsRoot, contextBuildOptions? })`。旧的 `createSessionRepository({ store, search })`、`createInMemorySessionStore()`、`createJsonlSessionStore()` 和 `createSqliteSessionStore()` 已不再是当前公共用法。
+崩溃在两次事务之间属于明确的不确定窗口。Provider 请求可能重复计费；工具只有声明 `replay: "safe"` 才能重放，`replay: "never"` 会生成合成的 interrupted 结果。已经落定的效果绝不重做。
 
-### 11.2 有界分支查询与 SQLite 派生缓存
+### 11.3 待处理内容与上下文尾部不变量
 
-Harness 的 `Session` 现在可以从活动叶节点或指定条目沿 `parentId` 查询一条分支：
+助手响应和工具结果只预留 ID，落定时直接成为 entry。`steer`、`followUp`、`nextRun` 与步骤中途的树写入则先把完整载荷放进 `pending.entry/{id}`，队列只引用 ID；放置事务同时插入 entry、删除 register、移动 leaf 并从队列移除 ID。
 
-```typescript
-const latestNote = await session.findEntryOnBranch({
-  type: "custom",
-  customType: "note",
-});
+因此每个提交边界上，待处理内容要么还在 register 中，要么已经成为 entry，不会出现半放置状态。这也保证同一 lane 的连续 provider context 除 compaction 外只在尾部增长，避免在已缓存上下文中间插入内容。
 
-const recentMessages = await session.findEntriesOnBranch({
-  start: await session.getLeafId(),
-  stopAtType: "compaction",
-  type: "message",
-  order: "newestFirst",
-  limit: 20,
-});
-```
+### 11.4 SQLite 后端与独立搜索
 
-查询语义需要分清四步：
+Node SQLite 后端现在位于 `packages/session-backends/sqlite-node/`，使用 `node:sqlite`，提供迁移、权威 entries/registers/usage 表、分段分支缓存、物化视图和可选 FTS。SQLite 写者租约带 fence token；旧写者失去租约后不得继续提交。
 
-1. `start` 省略时从当前活动叶节点开始；显式传入 `null` 返回空数组。
-2. `stopAtType` 和 `stopAtId` 先确定包含停止条目的遍历边界。
-3. `type` 与 `customType` 再过滤边界内的结果；停止条目不一定会通过过滤。
-4. `order` 默认 `newestFirst`，`limit` 在过滤后应用且必须是正整数；`findEntryOnBranch()` 等价于只取第一项。
+搜索仍是独立服务。共享 `SessionSearch` 只保证 `(sessionId, entryId)` 命中身份，并以 `AsyncIterable` 支持提前渲染和 `AbortSignal` 取消。内存/JSONL 可以扫描只读 session；SQLite FTS 在首次非空搜索时按需创建并从权威 entries 重建，此后由 trigger 同步。
 
-这些 API 查询的是分支路径，不是整个会话的追加顺序，也不会改变活动叶节点。它们适合读取某类扩展状态、最近一次配置变化或一个压缩边界内的消息；跨会话的全文检索仍由独立的 `SessionSearch` 负责。
+### 11.5 `close()`、`abort()` 与 fault
 
-SQLite 实现用 `branch_entries` 保存根到末端的派生路径，用 `branch_tips` 记录末端与缓存分支的对应关系。规范事实仍是 `session_entries.parent_id`：读取时会校验缓存的连续性与目标末端；缓存缺失或过期时，可在 savepoint（保存点）内从父链重建。这个设计让有界查询可以走缓存，但不能把缓存表误当成会话树的权威来源。
+- `abort()` 是业务中止：先持久记录取消意图，再向在途 effect 发信号，并完成工具结果对账。
+- `close()` 是受控崩溃：停止接受新工作，在安全边界释放资源，但不伪造完成，也不删除可恢复的 operation；新进程可取得写者租约后继续。
+- 权威提交失败会让 Harness 进入 faulted，停止全部新副作用。修复存储后，应从有效日志前缀重新打开并恢复。
 
-### 11.3 当前 `AgentHarness.shutdown()` 的生命周期
+不要用 PID、HTTP 健康或“进程还在”推断 durable operation 已完成；权威事实是 lane/op register 和终止事务。
 
-当前 `AgentHarness` 提供幂等的 `shutdown()`，用于永久关闭这个 Harness 实例。调用后它会：
+### 11.6 显式遥测不是业务状态
 
-1. 标记实例已经关闭，后续公开操作以 `invalid_state` 失败；
-2. 清空 steer、follow-up、next-turn 队列和尚未刷新的待写状态；
-3. 中止当前活动操作；
-4. 等待活动 operation（操作）和 mutation（变更）任务完成。
+`@earendil-works/pi-telemetry` 不使用全局 current span，也不绑定 OpenTelemetry。调用方把 `TelemetryContext` 显式传入，`startSpan()` 用回调管理 span 生命周期；关闭遥测时使用共享 `NOOP_TELEMETRY_CONTEXT`。应用可以实现 OpenTelemetry、Sentry 或日志适配器，并用一致性套件验证同步准入、父子关系、状态、属性合并和后端失败抑制。
 
-`waitForIdle()` 只等待 operation，不等待所有 mutation，因此它不等价于 `shutdown()`。关闭 Harness 实例也不会删除已经持久化的会话。
+Harness 与 AI 请求使用封闭、类型化 schema，名称以 `pi.harness.*`、`pi.session.*`、`pi.ai.*` 开头。遥测只用于诊断，不能存进会话、消息、快照或 deferred handle；默认也不应记录提示词、完成内容、工具参数/输出、文件内容、请求头或凭据。
 
-不要把这个 API 与 Harness v2 设计稿中的 `close()` 混为一谈：当前 `shutdown()` 终止并封闭实例；设计稿中的 `close()` 计划释放 writer claim（写入者占用），同时让未完成操作可以由其他进程恢复。后者在本教程基线中仍未实现。
+### 11.7 模型目录缓存、凭据同步与取消
+
+`ModelRuntime.create()` 默认恢复内置目录和 `~/.pi/agent/models-store.json` 中的缓存目录，不会自动访问 `pi.dev`。需要启动时联网刷新时显式设置 `allowModelNetwork` 和超时；也可以调用 `refresh({ allowNetwork: true, force: true, signal })`。同一提供商的普通网络刷新有四小时节流，`PI_OFFLINE` 会禁用模型网络访问。
+
+`login()`、`logout()`、`setRuntimeApiKey()` 和 `removeRuntimeApiKey()` 只有在本地目录组合与可用性快照一致后才结束，但不会等待远端目录最新。凭据已经提交而本地同步失败时会抛出 `CredentialSynchronizationError`；网络刷新失败也不会撤销成功的凭据变更。公开刷新接受 `AbortSignal`，由 SDK 宿主决定截止时间。
 
 ## 12. 编写第一个扩展
 
@@ -1340,13 +1268,13 @@ sequenceDiagram
 
 ### 14.3 `pi-protocol`、Client/Server 与现行 RPC 的边界
 
-`@earendil-works/pi-protocol` 定义的是实验性远程会话二进制协议 v2。每条消息在 wire（线上字节格式）中由两部分组成：
+`@earendil-works/pi-protocol` 定义的是实验性远程会话二进制协议 v1。每条消息在 wire（线上字节格式）中由两部分组成：
 
 ```text
 [4 字节无符号大端 CBOR 长度][一个 definite-length CBOR 消息]
 ```
 
-第一条客户端消息必须是带 `PROTOCOL_VERSION` 和 bearer token（持有者令牌）的 `hello`。后续消息使用带 `id` 的请求/响应信封和服务端事件信封。公开命令包括列出、新建、附加、分离会话，以及 prompt、steer、abort、切换模型和思考等级。
+第一条客户端消息必须是只带 `PROTOCOL_VERSION` 的 `hello`。Transport 必须在交换协议字节之前完成认证和访问控制，例如 Unix socket 使用文件系统权限，网络传输在连接建立时认证。后续消息使用带 `id` 的请求/响应信封和服务端事件信封。公开命令包括列出、新建、附加、分离会话，以及 prompt、steer、abort、切换模型和思考等级。
 
 状态消费必须遵守一个关键规则：
 
@@ -1359,14 +1287,14 @@ sequenceDiagram
 |---|---|---|
 | 当前状态 | 已接入 CLI，可直接运行 | 客户端、服务端核心和 Unix transport 已实现；backend 与旧 CLI 迁移未完成 |
 | 编码与分帧 | stdin/stdout 上的 JSONL | 4 字节长度前缀 + CBOR |
-| 提供内容 | 命令处理、AgentSession 接线、事件输出 | schema、请求关联、权威快照、会话租约、监听器、认证握手和会话服务核心 |
+| 提供内容 | 命令处理、AgentSession 接线、事件输出 | schema、请求关联、权威快照、会话租约、监听器和会话服务核心；认证属于 transport 建连阶段 |
 | transport | 标准输入输出 | 根 client/server 与传输无关；另有 Node/Bun Unix socket 子路径 |
-| 安全责任 | 宿主和操作系统负责权限边界 | `PiServer` 校验 bearer token 和帧上限；宿主仍负责安全传输、授权、backend 与系统隔离 |
+| 安全责任 | 宿主和操作系统负责权限边界 | transport 在协议前完成认证/访问控制；协议双方校验帧上限，宿主仍负责授权、backend 与系统隔离 |
 | 兼容性 | 当前产品协议 | 实验性，无兼容性保证 |
 
 `PiClient` 不会自动重连。一个连接可附加多个会话，`SessionLease` 以 shared（共享）或 exclusive（独占）模式协调本地所有权；最后一个 lease 释放后才向服务端 detach（分离）。服务端或成功响应携带的 snapshot 是权威状态，progress 事件只用于流式呈现。
 
-`PiServer` 通过 listener 接收有序字节连接，首条消息必须完成 token 和协议版本握手，再把命令转给 `PiSessionBackend`。同一个持久会话在进程内只打开一个 `PiSessionRuntime`，多个连接可以附加并接收快照或进度事件；冲突操作应由 runtime 拒绝，而不是由服务端悄悄排队。
+`PiServer` 通过已经完成认证的 listener 接收有序字节连接，首条协议消息只完成版本握手，再把命令转给 `PiSessionBackend`。会话列表返回无需取得运行时即可读取的 `SessionMetadata`；phase、model、thinking level、attachment 和 locking 等运行时状态只出现在已取得会话的 `SessionSnapshot` 中。同一个持久会话在进程内只打开一个 `PiSessionRuntime`，多个连接可以附加并接收快照或进度事件；冲突操作应由 runtime 拒绝，而不是由服务端悄悄排队。
 
 coding-agent 的 `RemoteSession` 在 `PiClient` 之上进一步协调 open/create/submit/abort/reconnect 生命周期，并把权威 transcript snapshot 与 progress 合并为 UI 可消费状态。它是可复用控制器，不表示当前 `pi` CLI 已改为远程模式。
 
@@ -1558,15 +1486,16 @@ pi --no-extensions
 6. `custom` 不进模型上下文，`custom_message` 会进入。
 7. SDK 适合同进程 Node.js 集成，RPC 适合跨进程和跨语言集成。
 8. `prompt` 的 RPC 成功响应不是任务完成信号，`agent_settled` 才是。
-9. 默认交互模式使用 `TuiMainScreen`；`pi --ui-mode fullscreen` 启用带可滚动对话记录和固定底部停靠区的 `TuiAltScreen`。
+9. 默认交互模式使用 `TuiMainScreen`；`pi --tui-mode fullscreen` 启用带可滚动、可全文搜索对话记录和固定底部停靠区的 `TuiAltScreen`。
 10. `registerMarkdownTransformer()` 只改 TUI 显示，不改会话或模型上下文。
 11. `pi-protocol` 已由实验性的 `PiClient` 和 `PiServer` 使用，但它们尚未替换现行 JSONL RPC 或旧 server CLI。
-12. Harness 由具体 `InMemorySessionRepository`、`JsonlSessionRepository` 或 `SqliteSessionRepository` 持有后端资源并构造 `Session`；搜索是独立投影。
-13. `findEntriesOnBranch()` 从指定条目沿父链做有界查询；SQLite 分支表是可校验、可重建的派生缓存，不是规范事实。
-14. `AgentHarness.shutdown()` 会永久关闭实例，不能用 `waitForIdle()` 或 Harness v2 的未来 `close()` 代替解释。
-15. 项目信任不是沙箱。
-16. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
-17. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
+12. Durable Harness 的权威数据只有不可变 entries、可变 registers 和追加式 usage ledger；索引与搜索都是派生投影。
+13. Lane 是单写者会话内部的并行操作域；`op.state` 是恢复所需的总量程序计数器。
+14. Provider 和真实工具调用都采用“意图提交 → 外部效果 → 落定提交”；不确定工具只有 `replay: "safe"` 才可重放。
+15. `AgentHarness.close()` 保留可恢复操作；业务取消应调用 `abort()`。
+16. 项目信任不是沙箱。
+17. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
+18. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
 
 ## 21. 中英文文档与当前源码的已知漂移
 
@@ -1580,8 +1509,9 @@ pi --no-extensions
 | RPC 名称 | 个别 SDK 文档称其为 JSON-RPC | 实际是自定义 JSONL 协议，不是 JSON-RPC 2.0 |
 | RPC 完成信号 | 个别示例在 `agent_end` 后结束 | 需要等待 `agent_settled` 才包含重试、压缩和后续消息 |
 | 扩展发现 | 文档主要写 `.ts` 与 `index.ts` | 实现也支持 `.js` 与 `index.js` |
-| Harness v2 | `harness-v2-effects.md` 与 `harness-v2-generator.md` 已给出两套确定性执行候选方案、三层测试策略和实现顺序 | 当前仍是目标设计；现行 `agent-loop.ts` 与 Harness 尚未实现任一 v2 状态机 |
-| Harness v2 方案边界 | 两份设计的第一、二部分相同，第三部分分别采用 effects gate 与 generator controller | 只能择一实现，不能把两套执行机制同时描述为当前能力 |
+| Durable Harness | 旧中文资料仍可能引用已经删除的两份 v2 候选稿 | 当前权威规范为 `packages/agent/docs/harness.md`，并已实现 lane、register、持久 operation、恢复、abort/close 和 effects 边界 |
+| 远程协议认证 | 旧说明把 bearer token 放在 `hello` 中 | 协议当前为 v1，`hello` 只含版本；transport 在协议字节交换前完成认证 |
+| JSON/RPC 流式事件 | 旧客户端累积 `message_update.message` 与 `partial` | 当前事件只发 delta 与累计 usage；客户端按 `contentIndex` 组装，`message_end.message` 才是权威消息 |
 
 这也是本教程分别引用源码和中英文文档、并明确“当前 CLI”与“通用 Harness”边界的原因。
 
@@ -1606,10 +1536,9 @@ pi --no-extensions
 - Agent 状态：`../packages/agent/src/agent.ts`
 - Agent 循环：`../packages/agent/src/agent-loop.ts`
 - Harness：`../packages/agent/src/harness/agent-harness.ts`
-- Harness 会话查询类型：`../packages/agent/src/harness/types.ts`
-- Harness 会话 repository：`../packages/agent/src/harness/session/repository.ts`
-- Harness 数组会话索引：`../packages/agent/src/harness/session/array-session-index.ts`
-- Harness JSONL/内存 repository：`../packages/agent/src/harness/session/jsonl-repo.ts`、`../packages/agent/src/harness/session/memory-repo.ts`
+- Harness 类型与公开接口：`../packages/agent/src/harness/types.ts`、`../packages/agent/src/harness/agent-harness.ts`
+- Harness 会话、存储与后端：`../packages/agent/src/harness/session/`
+- Harness 遥测 schema：`../packages/agent/src/harness/telemetry.ts`
 - 消息与停止原因类型：`../packages/ai/src/types.ts`
 - TUI 共享接口与渲染器：`../packages/tui/src/tui.ts`、`../packages/tui/src/tui-main-screen.ts`、`../packages/tui/src/tui-alt-screen.ts`
 - TUI 受约束布局：`../packages/tui/src/layout.ts`、`../packages/tui/src/components/v-stack.ts`、`../packages/tui/src/components/h-stack.ts`、`../packages/tui/src/components/scroll-view.ts`
@@ -1617,9 +1546,8 @@ pi --no-extensions
 - 远程会话客户端：`../packages/client/src/client.ts`、`../packages/client/src/session-handle.ts`、`../packages/client/src/connection.ts`
 - 远程会话服务端：`../packages/server/src/server.ts`、`../packages/server/src/sessions.ts`、`../packages/server/src/transports/unix/listener.ts`
 - coding-agent 远程协调器：`../packages/coding-agent/src/client/remote-session.ts`
-- SQLite 初始迁移：`../packages/storage/sqlite-node/src/sqlite/migrations/001_initial.sql`
-- SQLite 分支末端迁移：`../packages/storage/sqlite-node/src/sqlite/migrations/002_branch_tips.sql`
-- SQLite 分支缓存：`../packages/storage/sqlite-node/src/sqlite/storage/branch-cache.ts`
+- SQLite session backend：`../packages/session-backends/sqlite-node/src/`
+- 厂商中立遥测：`../packages/telemetry/src/`
 
 ### 延伸阅读
 
@@ -1637,6 +1565,8 @@ pi --no-extensions
 - [RPC 模式](../packages/coding-agent/docs/rpc.zh-CN.md)
 - [安全](../packages/coding-agent/docs/security.zh-CN.md)
 - [容器化](../packages/coding-agent/docs/containerization.zh-CN.md)
-- [Harness v2 effects 设计稿](../packages/agent/docs/harness-v2-effects.zh-CN.md)
-- [Harness v2 generator 设计稿](../packages/agent/docs/harness-v2-generator.zh-CN.md)
+- [Durable Harness 实现规范](../packages/agent/docs/harness.zh-CN.md)
+- [会话搜索](../packages/agent/docs/search.zh-CN.md)
+- [Harness 遥测 Schema](../packages/agent/docs/telemetry-schema.zh-CN.md)
+- [遥测包](../packages/telemetry/README.zh-CN.md)
 - [实验性远程会话协议](../packages/protocol/README.zh-CN.md)
