@@ -206,6 +206,7 @@ Ollama 会忽略 `apiKey`，这里的值只是占位符。Pi 仍把模型视为�
 | `input` | 否 | `["text"]` | 输入类型：`["text"]` 或 `["text", "image"]` |
 | `contextWindow` | 否 | `128000` | 上下文窗口 token 数 |
 | `maxTokens` | 否 | `16384` | 最大输出 token 数 |
+| `samplingParams` | 否 | 省略 | 原样合并到每次请求体中的采样参数（见下文） |
 | `cost` | 否 | 全部为零 | 每百万 token 费率，以及可选的按整次请求输入量分级计价 |
 | `compat` | 否 | 提供商 `compat` | 提供商兼容性覆盖；两级都设置时与提供商级 `compat` 合并 |
 
@@ -235,6 +236,26 @@ Ollama 会忽略 `apiKey`，这里的值只是占位符。Pi 仍把模型视为�
 
 - `/model`、`--list-models` 和交互页脚按模型 `id` 显示条目。
 - 配置的 `name` 用于模型匹配和次要详情文字，不会替代页脚/状态栏中的模型 ID。
+
+### 采样参数
+
+`samplingParams` 是一个自由格式对象。Pi 设置自身字段后，会把它原样合并到该模型的每个请求体中，因此其中的键优先。可用它发送 Pi 未建模的采样参数，包括 llama.cpp 的 `min_p` 或 vLLM 的 `top_k` 等服务器专用参数：
+
+```json
+{
+  "id": "deepseek-v4-flash",
+  "samplingParams": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 0,
+    "min_p": 0.0
+  }
+}
+```
+
+只有 OpenAI 兼容 API（`openai-completions`、`openai-responses`、`azure-openai-responses`）会应用它，其他 API 会忽略。键会覆盖 Pi 的同名请求字段，例如这里的 `temperature` 优先于请求级 temperature；因此对某个模型，最好把它作为唯一的采样事实来源。在 `modelOverrides` 中，`samplingParams` 会按键与基础模型值合并。
+
+也可以在这里设置固定的推理 token 上限，但它不会跟随 `thinkingBudgets`，也不会为答案预留空间。对此应优先使用 `compat.thinkingTokenBudgetField`（或别名 `supportsThinkingTokenBudget`）。
 
 ### 推理级别映射
 
@@ -340,7 +361,7 @@ Ollama 会忽略 `apiKey`，这里的值只是占位符。Pi 仍把模型视为�
 }
 ```
 
-每个模型的 `modelOverrides` 支持：`name`、`reasoning`、`thinkingLevelMap`、`input`、`cost`（部分字段）、`contextWindow`、`maxTokens`、`headers`、`compat`。
+每个模型的 `modelOverrides` 支持：`name`、`reasoning`、`thinkingLevelMap`、`input`、`cost`（部分字段）、`contextWindow`、`maxTokens`、`samplingParams`（按键合并）、`headers`、`compat`。
 
 直接使用 OpenAI 的 GPT-5.6 Sol、Terra 和 Luna 时，默认上下文窗口为 `272000`，确保请求处于 OpenAI 短上下文计价档。如果要启用 OpenAI 的 105 万上下文窗口，请对每个使用的模型单独提高：
 
@@ -450,8 +471,11 @@ Pi 默认按工具发送 `eager_input_streaming: true`。如果代理或 Anthrop
 | `requiresAssistantAfterToolResult` | 工具结果后接用户消息之前，是否需要插入助手消息 |
 | `requiresThinkingAsText` | 是否将推理块转换为纯文本 |
 | `requiresReasoningContentOnAssistantMessages` | 启用推理时，重放的所有助手消息是否包含空 `reasoning_content` |
-| `thinkingFormat` | 使用 `reasoning_effort`、`openrouter`、`deepseek`、`together`、`zai`、`qwen`、`chat-template` 或 `qwen-chat-template` 推理参数 |
-| `chatTemplateKwargs` | `thinkingFormat: "chat-template"` 使用的 `chat_template_kwargs`；用 `{ "$var": "thinking.enabled" }` 或 `{ "$var": "thinking.effort" }` 表示由 Pi 控制的推理值 |
+| `thinkingFormat` | 使用 `reasoning_effort`、`openrouter`、`deepseek`、`together`、`baseten`、`zai`、`qwen`、`chat-template` 或 `qwen-chat-template` 推理参数 |
+| `chatTemplateKwargs` | `thinkingFormat: "chat-template"` 使用的 `chat_template_kwargs`；用 `{ "$var": "thinking.enabled" }`、`{ "$var": "thinking.effort" }` 或 `{ "$var": "thinking.budget" }` 表示由 Pi 控制的推理值 |
+| `chatTemplateArgs` | `thinkingFormat: "baseten"` 使用的 `chat_template_args`；用 `{ "$var": "thinking.enabled" }`、`{ "$var": "thinking.effort" }` 或 `{ "$var": "thinking.budget" }` 表示由 Pi 控制的推理值 |
+| `thinkingTokenBudgetField` | 使用 `thinkingBudgets` 限制推理 token 的顶层请求字段，并会钳制预算，至少为答案保留 1024 token：vLLM 用 `"thinking_token_budget"`，Qwen/DashScope/SGLang 用 `"thinking_budget"`，llama.cpp 用 `"thinking_budget_tokens"`。默认关闭，生成目录不会设置。 |
+| `supportsThinkingTokenBudget` | `thinkingTokenBudgetField: "thinking_token_budget"`（vLLM）的别名。优先使用 `thinkingTokenBudgetField`。默认 `false`。 |
 | `cacheControlFormat` | 在系统提示词、最后一个工具定义，以及最后一段用户/助手/工具结果文本中使用 Anthropic 风格 `cache_control` 标记。目前只支持 `anthropic`。 |
 | `sendSessionAffinityHeaders` | 对 `openai-completions`，启用缓存时是否按会话 ID 发送会话亲和请求头。默认 `false`。 |
 | `sessionAffinityFormat` | `openai-completions` 和 `openai-responses` 的会话亲和请求头格式：`openai` 发送 `session_id`/`x-client-request-id`（completions 还发 `x-session-affinity`）；`openai-nosession` 省略含下划线的 `session_id`；`openrouter` 发送 `x-session-id`。不影响 `prompt_cache_key` 请求体参数。默认自动检测。 |
@@ -462,7 +486,9 @@ Pi 默认按工具发送 `eager_input_streaming: true`。如果代理或 Anthrop
 | `openRouterRouting` | OpenRouter 提供商路由偏好。对象原样发送到 [OpenRouter API 请求](https://openrouter.ai/docs/guides/routing/provider-selection)的 `provider` 字段。 |
 | `vercelGatewayRouting` | 用于选择提供商的 Vercel AI Gateway 路由配置（`only`、`order`） |
 
-`openrouter` 使用 `reasoning: { effort }`。`together` 使用 `reasoning: { enabled }`，并在启用 `supportsReasoningEffort` 时同时发送 `reasoning_effort`。`qwen` 使用顶层 `enable_thinking`。本地 Qwen 兼容服务器如果要求 `chat_template_kwargs.enable_thinking` 和 `preserve_thinking`，请使用 `qwen-chat-template`。vLLM/Hugging Face 对话模板需要可配置 `chat_template_kwargs` 时使用 `chat-template`，例如 DeepSeek V3.x 模板使用 `chatTemplateKwargs: { "thinking": { "$var": "thinking.enabled" } }`。
+`openrouter` 使用 `reasoning: { effort }`。`together` 使用 `reasoning: { enabled }`，并在启用 `supportsReasoningEffort` 时同时发送 `reasoning_effort`。`qwen` 使用顶层 `enable_thinking`。本地 Qwen 兼容服务器如果要求 `chat_template_kwargs.enable_thinking` 和 `preserve_thinking`，请使用 `qwen-chat-template`。vLLM/Hugging Face 对话模板需要可配置 `chat_template_kwargs` 时使用 `chat-template`，例如 DeepSeek V3.x 模板使用 `chatTemplateKwargs: { "thinking": { "$var": "thinking.enabled" } }`。提供商通过 `chat_template_args` 暴露开关值，并可选支持顶层 `reasoning_effort` 时，请使用 `thinkingFormat: "baseten"` 和 `chatTemplateArgs`。
+
+`thinkingTokenBudgetField` 与 `thinkingFormat` 相互独立。不要在生成的 Qwen 目录中启用它：这些模型已经发送 `reasoning_effort`，而 DashScope 会拒绝同时出现 `thinking_budget` 和 `reasoning_effort`。
 
 `cacheControlFormat: "anthropic"` 适用于通过文本内容和工具定义上的 `cache_control` 标记，提供 Anthropic 风格提示词缓存的 OpenAI 兼容提供商。
 

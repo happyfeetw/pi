@@ -15,7 +15,7 @@ const transportFactory: ByteTransportFactory = async (handlers) => {
   };
 };
 
-const client = new PiClient({ token: bearerToken, transportFactory });
+const client = new PiClient({ transportFactory });
 await client.connect();
 const session = await client.createSession({ cwd: "/workspace" });
 const unsubscribe = session.subscribe((snapshot) => render(snapshot));
@@ -23,9 +23,9 @@ await session.prompt("Inspect this project");
 unsubscribe();
 ```
 
-收到字节时调用 `handlers.onData(chunk)`；传输正常关闭时调用 `handlers.onClose()`；传输失败时调用 `handlers.onError(error)`。每次连接尝试都必须由工厂创建新的传输实例。
+收到字节时调用 `handlers.onData(chunk)`；传输正常关闭时调用 `handlers.onClose()`；传输失败时调用 `handlers.onError(error)`。每次连接尝试都必须由工厂创建新的传输实例，并在完成任何传输层认证后才返回。例如，WebSocket 工厂可以在升级请求中提供凭据。
 
-`PiClient` 不会自动重连。断开后请调用 `reconnect()`。一个连接可以附加多个会话。请求通过 ID 关联。服务端快照以及成功响应中携带的快照是权威状态；progress 事件不会以乐观方式修改快照状态。可通过 `client.snapshot?.sessions` 读取缓存的会话摘要；调用 `listSessions()` 可向服务端重新请求最新列表。
+`PiClient` 不会自动重连。断开后请调用 `reconnect()`。一个连接可以附加多个会话。请求通过 ID 关联。服务端快照以及成功响应中携带的快照是权威状态；progress 事件不会以乐观方式修改快照状态。可通过 `client.snapshot?.sessions` 读取缓存的会话元数据；调用 `listSessions()` 可向服务端请求刷新的持久元数据。获取会话后才能访问运行时状态。
 
 `acquireSession()` 返回独立的 `SessionLease`，不能直接构造 lease。生命周期或变更协调器应使用 `{ mode: "exclusive" }`；多个底层消费者确实需要共享会话时使用 `{ mode: "shared" }`。已有任何 lease 时，独占获取会以 `PiSessionOwnershipError` 失败；已有独占 lease 时，共享获取也会失败。`attachSession()` 是共享获取的便捷方法。`createSession()` 则为新会话返回独占 lease。
 
@@ -37,7 +37,7 @@ unsubscribe();
 
 `PiClientOptions.maxFrameLength` 同时限制入站和出站 CBOR 载荷。客户端与服务端应配置相同的限制。传输实现还应单独限制排队中的出站字节数，并保证发送顺序。
 
-应把对端视为不可信。需要时使用安全传输，并妥善保护协议使用的 bearer token（持有者令牌）。
+应把对端视为不可信。请使用具备适当访问控制的安全传输，并在建立传输时完成认证。
 
 订阅回调抛出的异常不会影响协议状态。可通过 `PiClientOptions.onListenerError` 把这些异常报告到应用日志或诊断系统。
 
@@ -50,7 +50,6 @@ import { PiClient } from "@earendil-works/pi-client";
 import { createUnixTransportFactory } from "@earendil-works/pi-client/unix";
 
 const client = new PiClient({
-  token: bearerToken,
   transportFactory: createUnixTransportFactory({
     path: "/tmp/pi.sock",
   }),

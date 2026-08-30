@@ -35,9 +35,10 @@ Pi 从以下位置加载技能：
 
 发现规则：
 
-- 在 `~/.pi/agent/skills/` 和 `.pi/skills/` 中，根目录下的 `.md` 文件会分别识别为独立技能
+- 在 `~/.pi/agent/skills/` 和 `.pi/skills/` 中，根目录下的 `.md` 文件只有在包含有效技能 frontmatter 且 `description` 非空时，才会识别为独立技能
 - 在所有技能位置中，Pi 都会递归发现包含 `SKILL.md` 的目录
-- 在 `~/.agents/skills/` 和项目级 `.agents/skills/` 中，根目录下的 `.md` 文件会被忽略
+- 在 `~/.agents/skills/` 和项目级 `.agents/skills/` 中，根目录下的 `.md` 文件会被忽略；分组目录中的嵌套 `.md` 文件如果声明了技能 frontmatter，则会被发现
+- 除 `SKILL.md` 外，根目录中看起来不像技能的 Markdown 文件会被静默忽略
 
 使用 `--no-skills` 可禁用自动发现（通过 `--skill` 显式指定的路径仍会加载）。
 
@@ -188,7 +189,7 @@ Pi 会按照 Agent Skills 标准校验技能。以下多数问题只会产生警
 
 未知的 frontmatter 字段会被忽略。
 
-**例外：** 缺少 description 的技能不会加载。
+已声明但缺少 description 的技能不会加载。格式错误的 `SKILL.md`，以及缺少 description 的 `SKILL.md`，会产生警告且不会加载。其他没有有效技能 frontmatter 的 Markdown 文件会被忽略。
 
 如果不同位置出现同名技能，Pi 会发出警告，并保留最先发现的技能。
 

@@ -330,7 +330,8 @@ user sends another prompt ◄─────────────────
 
 /compact or auto-compaction
   ├─► session_before_compact (can cancel or customize)
-  └─► session_compact
+  ├─► session_compact (success)
+  └─► session_compact_failed (failure or abort)
 
 /tree navigation
   ├─► session_before_tree (can cancel or customize)
@@ -448,7 +449,7 @@ pi.on("session_before_fork", async (event, ctx) => {
 分叉或克隆成功后，Pi 先为旧扩展实例发出 `session_shutdown`，再为新会话重载并重新绑定扩展，随后发出 `session_start`，其中 `reason: "fork"`，并带 `previousSessionFile`。
 请在 `session_shutdown` 中清理资源，再在 `session_start` 中重建内存状态。
 
-#### session_before_compact / session_compact
+#### session_before_compact / session_compact / session_compact_failed
 
 上下文压缩时触发，详见[压缩文档](compaction.zh-CN.md)。
 
@@ -478,6 +479,14 @@ pi.on("session_compact", async (event, ctx) => {
   // event.fromExtension - whether extension provided it
   // event.reason - "manual" (/compact), "threshold", or "overflow"
   // event.willRetry - whether the aborted turn is retried after compaction (overflow recovery)
+});
+
+pi.on("session_compact_failed", async (event, ctx) => {
+  // event.reason - "manual" (/compact), "threshold", or "overflow"
+  // event.errorMessage - present for non-abort failures
+  // event.aborted - true for cancelled/aborted compactions
+  // event.willRetry - whether the aborted turn would have retried after compaction
+  // event.fromExtension - whether extension-provided compaction content was being used
 });
 ```
 
@@ -568,6 +577,24 @@ pi.on("agent_end", async (event, ctx) => {
 
 pi.on("agent_settled", async (_event, ctx) => {
   // ctx.isIdle() is true here unless another extension started a new run.
+});
+```
+
+#### ui_prompt_start / ui_prompt_end
+
+这两个只通知的生命周期事件包围面向用户且会阻塞的扩展 UI 提示。`ctx.ui.select()`、`ctx.ui.confirm()`、`ctx.ui.input()`、`ctx.ui.editor()` 和 `ctx.ui.custom()` 都会触发它们，使宿主或状态集成能够报告“等待用户”，而不是笼统地显示“运行中”。
+
+嵌套或重叠的提示会合并为一个最外层等待区间。处理器按尽力而为原则调用；显示或关闭提示前不会等待处理器完成。
+
+```typescript
+pi.on("ui_prompt_start", async (event, ctx) => {
+  // event.reason === "ui_prompt"
+  // event.kind: "select" | "confirm" | "input" | "editor" | "custom"
+  // event.title: prompt title when available
+});
+
+pi.on("ui_prompt_end", async (event, ctx) => {
+  // Pi is no longer waiting on that UI prompt span.
 });
 ```
 
@@ -762,7 +789,8 @@ pi.on("thinking_level_select", async (event, ctx) => {
 - 对 `event.input` 的修改会影响实际工具执行
 - 后续 `tool_call` 处理器会看到前面处理器的修改
 - 修改后不会重新校验
-- `tool_call` 返回值只通过 `{ block: true, reason?: string }` 控制是否阻止
+- `tool_call` 返回值通过 `{ block: true, reason?: string, terminate?: boolean }` 控制是否阻止
+- `terminate` 只对被阻止的调用生效；只有批次中每个最终结果都要求终止时，智能体才会提前停止
 
 ```typescript
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
@@ -778,7 +806,7 @@ pi.on("tool_call", async (event, ctx) => {
     event.input.command = `source ~/.profile\n${event.input.command}`;
 
     if (event.input.command.includes("rm -rf")) {
-      return { block: true, reason: "Dangerous command" };
+      return { block: true, reason: "Dangerous command", terminate: true };
     }
   }
 
@@ -1425,12 +1453,16 @@ pi.sendUserMessage([
 // During streaming - must specify delivery mode
 pi.sendUserMessage("Focus on error handling", { deliverAs: "steer" });
 pi.sendUserMessage("And then summarize", { deliverAs: "followUp" });
+
+// Opt in to extension command dispatch and skill/prompt template expansion
+pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
 ```
 
 **选项：**
 - 智能体流式输出时必须指定 `deliverAs`：
   - `"steer"`：当前助手轮次完成工具调用后交付
   - `"followUp"`：等待智能体完成全部工具后交付
+- `expandPromptTemplates`：分派扩展命令，并展开技能命令和提示词模板；默认 `false`
 
 未流式输出时立即发送并触发新轮次；流式输出时未提供 `deliverAs` 会抛错。
 
@@ -1707,7 +1739,9 @@ pi.events.emit("my:event", { ... });
 
 扩展工厂执行期间的调用会排队，待运行器初始化后应用；初始加载阶段后，例如用户完成设置流程的命令处理器中调用，会立即生效，无需 `/reload`。
 
-动态提供商可以实现 `refreshModels`。Pi 在刷新模型时调用它，把返回列表同步发布到提供商，并传入标准凭据、存储、网络和信号上下文。是否通过 `context.store` 持久保存目录由扩展决定；llama.cpp 等实时服务器可以忽略。
+动态提供商可以实现 `refreshModels`。Pi 在刷新模型时调用它，把返回列表同步发布到提供商，并传入标准凭据、已存目录、网络和信号上下文。扩展可以通过带代次校验的 `context.publish({ persist: entry })` 决定是否持久化目录元数据；llama.cpp 等实时服务器可以直接返回模型而不持久化。
+
+`context.signal` 始终是具体信号，提供商回调必须把它传给阻塞 I/O。公开的 `ModelRuntime.refresh()` 和 `ModelRegistry.refresh()` 接受可选信号；省略时不设时限，由扩展和应用自行选择截止时间。即使提供商忽略信号，取消仍会停止调用方等待，但只有提供商配合才能停止底层工作。
 
 需要原生提供商认证、筛选、刷新或流行为的扩展，可注册来自 `@earendil-works/pi-ai` 的完整 `Provider`。该提供商成为组合基础，`models.json` 覆盖仍叠加在它之上。
 
@@ -1797,7 +1831,8 @@ pi.registerProvider("corporate-ai", {
       const code = await callbacks.onPrompt({ message: "Enter code:" });
       return { refresh: code, access: code, expires: Date.now() + 3600000 };
     },
-    async refreshToken(credentials) {
+    async refreshToken(credentials, signal) {
+      signal.throwIfAborted();
       // Refresh logic
       return credentials;
     },
@@ -1818,7 +1853,7 @@ pi.registerProvider("corporate-ai", {
 - `headers`：请求中包含的自定义请求头
 - `authHeader`：为 true 时自动添加 `Authorization: Bearer` 请求头
 - `models`：模型定义数组；提供后替换该提供商的全部现有模型。单个模型可通过 `baseUrl` 覆盖提供商端点
-- `refreshModels`：异步动态发现回调；返回模型替换扩展提供的模型。仅在结果需要持久化时使用限定范围的 `context.store`
+- `refreshModels`：异步动态发现回调；返回模型替换扩展提供的模型。`context.stored` 包含持久化的提供商快照；只有更新后的目录数据需要持久化时，才使用带代次校验的 `context.publish({ persist: entry })`。使用 `persist: null` 可删除该快照
 - `oauth`：支持 `/login` 的 OAuth 提供商配置；提供后会出现在登录菜单
 - `streamSimple`：非标准 API 的自定义流式实现
 
@@ -2042,7 +2077,7 @@ pi.registerTool({
 
 ### 覆盖内置工具
 
-扩展可以注册同名工具来覆盖内置工具（`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`）。交互模式会显示警告。
+扩展可以注册同名工具来覆盖内置工具（`read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls`）。交互模式会显示警告。
 
 ```bash
 # Extension's read tool replaces built-in read
@@ -2066,6 +2101,7 @@ pi --no-builtin-tools -e ./my-extension.ts
 内置工具实现：
 - [read.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/read.ts)：`ReadToolDetails`
 - [bash.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/bash.ts)：`BashToolDetails`
+- [powershell.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/powershell.ts)：`PowerShellToolDetails`
 - [edit.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/edit.ts)
 - [write.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/write.ts)
 - [grep.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/grep.ts)：`GrepToolDetails`
@@ -2101,11 +2137,11 @@ pi.registerTool({
 });
 ```
 
-**操作接口：** `ReadOperations`、`WriteOperations`、`EditOperations`、`BashOperations`、`LsOperations`、`GrepOperations`、`FindOperations`
+**操作接口：** `ReadOperations`、`WriteOperations`、`EditOperations`、`BashOperations`、`PowerShellOperations`、`LsOperations`、`GrepOperations`、`FindOperations`
 
 处理 `user_bash` 时，扩展可复用 Pi 的本地 Shell 后端 `createLocalBashOperations()`，无需自行实现本地进程启动、Shell 解析和进程树终止。
 
-Bash 工具也支持 spawn 钩子，可在执行前调整命令、工作目录或环境变量：
+`bash` 和 `powershell` 工具也支持 spawn 钩子，可在执行前调整命令、工作目录或环境变量：
 
 ```typescript
 import { createBashTool } from "@earendil-works/pi-coding-agent";
@@ -2119,7 +2155,7 @@ const bashTool = createBashTool(cwd, {
 });
 ```
 
-`createBashTool()` 通过 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL` 向命令暴露当前会话。注入发生在 `spawnHook` 前，因此钩子会在 `env` 中收到这些值；像示例一样展开现有环境即可保留。设置 `exposeSessionEnvironment: false` 可禁用：
+`createBashTool()` 和 `createPowerShellTool()` 通过 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL` 向命令暴露当前会话。注入发生在 `spawnHook` 前，因此钩子会在 `env` 中收到这些值；像示例一样展开现有环境即可保留。设置 `exposeSessionEnvironment: false` 可禁用：
 
 ```typescript
 const bashTool = createBashTool(cwd, {
@@ -2127,7 +2163,7 @@ const bashTool = createBashTool(cwd, {
 });
 ```
 
-变量语义参见[会话环境变量](environment-variables.zh-CN.md#bash-工具的会话环境变量)。包含 `--ssh` 参数的完整 SSH 示例参见 [ssh.ts](../examples/extensions/ssh.ts)。
+变量语义参见[Shell 工具的会话环境](environment-variables.zh-CN.md#shell-工具的会话环境)。包含 `--ssh` 参数的完整 SSH 示例参见 [ssh.ts](../examples/extensions/ssh.ts)。
 
 ### 输出截断
 

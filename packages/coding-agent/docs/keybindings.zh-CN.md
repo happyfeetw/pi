@@ -10,7 +10,7 @@
 
 ## 按键格式
 
-格式为 `modifier+key`。修饰键包括 `ctrl`、`shift`、`alt`，可以组合使用；按键包括：
+格式为 `modifier+key`。修饰键包括 `ctrl`、`shift`、`alt`、`super`，可以组合使用；按键包括：
 
 - **字母：** `a-z`
 - **数字：** `0-9`
@@ -18,7 +18,9 @@
 - **功能键：** `f1`-`f12`
 - **符号：** `` ` ``、`-`、`=`、`[`、`]`、`\`、`;`、`'`、`,`、`.`、`/`、`!`、`@`、`#`、`$`、`%`、`^`、`&`、`*`、`(`、`)`、`_`、`+`、`|`、`~`、`{`、`}`、`:`、`<`、`>`、`?`
 
-修饰键组合示例：`ctrl+shift+x`、`alt+ctrl+x`、`ctrl+shift+alt+x`、`ctrl+1`。
+修饰键组合示例：`ctrl+shift+x`、`alt+ctrl+x`、`ctrl+shift+alt+x`、`super+k`、`ctrl+super+k`、`ctrl+1`。
+
+`super` 绑定要求终端能单独上报该修饰键，通常需要 Kitty 键盘协议。不支持该能力的终端中，这类绑定可能无效。
 
 ## 所有操作
 
@@ -26,18 +28,22 @@
 
 | 快捷键 ID | 默认按键 | 说明 |
 |--------|---------|-------------|
-| `tui.editor.cursorUp` | `up` | 光标上移 |
-| `tui.editor.cursorDown` | `down` | 光标下移 |
+| `tui.editor.cursorUp` | `up` | 光标上移；位于顶部时浏览更早的历史记录 |
+| `tui.editor.cursorDown` | `down` | 光标下移；位于底部时浏览更新的历史记录 |
+| `tui.editor.historyPrevious` | *无* | 选择上一条提示词历史记录 |
+| `tui.editor.historyNext` | *无* | 选择下一条提示词历史记录 |
 | `tui.editor.cursorLeft` | `left`、`ctrl+b` | 光标左移 |
 | `tui.editor.cursorRight` | `right`、`ctrl+f` | 光标右移 |
 | `tui.editor.cursorWordLeft` | `alt+left`、`ctrl+left`、`alt+b` | 向左移动一个单词 |
 | `tui.editor.cursorWordRight` | `alt+right`、`ctrl+right`、`alt+f` | 向右移动一个单词 |
-| `tui.editor.cursorLineStart` | `home`、`ctrl+a` | 移到行首 |
-| `tui.editor.cursorLineEnd` | `end`、`ctrl+e` | 移到行尾 |
+| `tui.editor.cursorLineStart` | `home`、`ctrl+home`、`ctrl+a` | 移到行首 |
+| `tui.editor.cursorLineEnd` | `end`、`ctrl+end`、`ctrl+e` | 移到行尾 |
 | `tui.editor.jumpForward` | `ctrl+]` | 向前跳转到指定字符 |
 | `tui.editor.jumpBackward` | `ctrl+alt+]` | 向后跳转到指定字符 |
-| `tui.editor.pageUp` | `pageUp` | 向上翻页 |
-| `tui.editor.pageDown` | `pageDown` | 向下翻页 |
+| `tui.editor.pageUp` | `pageUp`、`ctrl+pageUp` | 向上翻页 |
+| `tui.editor.pageDown` | `pageDown`、`ctrl+pageDown` | 向下翻页 |
+
+专用历史记录操作无论光标位于多行提示词的何处，都会切换历史条目。主编辑器获得焦点时，显式历史绑定优先于应用操作；因此把 `tui.editor.historyPrevious` 绑定到 `ctrl+p` 会在该上下文覆盖模型轮换，但不会改变选择器中的 `Ctrl+P`。
 
 ### TUI 编辑器删除
 
@@ -64,7 +70,7 @@
 |--------|---------|-------------|
 | `tui.editor.yank` | `ctrl+y` | 粘贴最近删除的文本 |
 | `tui.editor.yankPop` | `alt+y` | 粘贴后在已删除文本之间轮换 |
-| `tui.editor.undo` | `ctrl+-` | 撤销上一次编辑 |
+| `tui.editor.undo` | `ctrl+-`（Windows 上为 `ctrl+z`；WSL 上为 `alt+z`） | 撤销上一次编辑 |
 
 ### TUI 剪贴板和选择
 
@@ -80,14 +86,33 @@
 
 ### TUI 全屏视口
 
-这些操作在交互模式使用 `--ui-mode fullscreen` 时生效，并作用于主要的对话记录滚动区域。触控板双指滚动和鼠标滚轮会滚动指针下方的区域；指针位于固定的编辑器、状态栏或页脚停靠区时，则回退为滚动对话记录。单击 OSC 8 超链接会通过默认处理程序打开链接；按住鼠标主键拖动可选择文本并复制到剪贴板，在对话记录顶部或底部边缘按住时还会自动滚动到屏幕外内容。
+这些操作在交互模式使用 `--tui-mode fullscreen` 时生效，并作用于主要的对话记录滚动区域。触控板双指滚动和鼠标滚轮会滚动指针下方的区域；指针位于固定的编辑器、状态栏或页脚停靠区时，则回退为滚动对话记录。单击 OSC 8 超链接会通过默认处理程序打开链接；按住鼠标主键拖动可选择文本并复制到剪贴板，在对话记录顶部或底部边缘按住时还会自动滚动到屏幕外内容。终端特定的鼠标和触控板行为参阅[终端配置](terminal-setup.zh-CN.md)。
+
+全屏对话记录绑定优先于编辑器绑定。因此，全屏模式中默认的无修饰导航键控制对话记录，其 `ctrl` 变体仍控制编辑器；全屏模式之外，两种变体都控制编辑器。
+
+| 按键 | 普通模式 | 全屏模式 |
+|-----|--------------|-----------------|
+| `home`、`end` | 编辑器 | 对话记录 |
+| `ctrl+home`、`ctrl+end` | 编辑器 | 编辑器 |
+| `pageUp`、`pageDown` | 编辑器 | 对话记录 |
+| `ctrl+pageUp`、`ctrl+pageDown` | 编辑器 | 编辑器 |
+
+仍可通过普通操作绑定配置这套路由。例如，`"tui.altScreen.pageUp": "ctrl+pageUp"` 会让全屏模式中的 `pageUp` 控制编辑器、`ctrl+pageUp` 控制对话记录。绑定 `tui.altScreen.halfPageUp` 和 `tui.altScreen.halfPageDown` 可按半页移动；绑定 `tui.altScreen.lineUp` 和 `tui.altScreen.lineDown` 可逐行移动。把 `"tui.altScreen.pageUp"` 设为 `[]` 会完全禁用该对话记录快捷键。用户绑定会替换对应操作的默认值。
 
 | 快捷键 ID | 默认按键 | 说明 |
 |--------|---------|-------------|
 | `tui.altScreen.pageUp` | `pageUp` | 对话记录向上滚动一页 |
 | `tui.altScreen.pageDown` | `pageDown` | 对话记录向下滚动一页 |
-| `tui.altScreen.previousPrompt` | `ctrl+shift+up` | 跳到上一条带标记的消息 |
-| `tui.altScreen.nextPrompt` | `ctrl+shift+down` | 跳到下一条带标记的消息 |
+| `tui.altScreen.halfPageUp` | *无* | 对话记录向上滚动半页 |
+| `tui.altScreen.halfPageDown` | *无* | 对话记录向下滚动半页 |
+| `tui.altScreen.lineUp` | *无* | 对话记录向上滚动一行 |
+| `tui.altScreen.lineDown` | *无* | 对话记录向下滚动一行 |
+| `tui.altScreen.previousPrompt` | `ctrl+shift+up`；Windows 和 WSL 另有 `ctrl+up` | 跳到上一条带标记的消息 |
+| `tui.altScreen.nextPrompt` | `ctrl+shift+down`；Windows 和 WSL 另有 `ctrl+down` | 跳到下一条带标记的消息 |
+| `tui.altScreen.search` | `ctrl+shift+f`（Windows 和 WSL 上为 `ctrl+f`） | 搜索已渲染的对话记录 |
+| `tui.altScreen.searchNext` | `enter`、`ctrl+g` | 搜索时选择下一个匹配项 |
+| `tui.altScreen.searchPrevious` | `shift+enter`、`ctrl+shift+g` | 搜索时选择上一个匹配项 |
+| `tui.altScreen.searchClose` | `escape` | 关闭对话记录搜索 |
 | `tui.altScreen.top` | `home` | 滚动到对话记录开头 |
 | `tui.altScreen.bottom` | `end` | 滚动到对话记录末尾并跟随新输出 |
 
@@ -96,11 +121,11 @@
 | 快捷键 ID | 默认按键 | 说明 |
 |--------|---------|-------------|
 | `app.interrupt` | `escape` | 取消/中止 |
-| `app.clear` | `ctrl+c` | 清空编辑器 |
+| `app.clear` | `ctrl+c` | 第一次清空编辑器，第二次退出 |
 | `app.exit` | `ctrl+d` | 编辑器为空时退出 |
 | `app.suspend` | `ctrl+z`（Windows 上无默认值） | 挂起到后台 |
 | `app.editor.external` | `ctrl+g` | 在外部编辑器中打开（依次使用 `externalEditor`、`$VISUAL`、`$EDITOR`、Windows 上的 Notepad，或其他平台的 `nano`） |
-| `app.clipboard.pasteImage` | `ctrl+v`（Windows 上为 `alt+v`） | 从剪贴板粘贴图片 |
+| `app.clipboard.pasteImage` | `ctrl+v`（Windows 和 WSL 上为 `alt+v`） | 从剪贴板粘贴图片或文本 |
 
 ### 会话
 
@@ -123,7 +148,7 @@
 |--------|---------|-------------|
 | `app.model.select` | `ctrl+l` | 打开模型选择器 |
 | `app.model.cycleForward` | `ctrl+p` | 切换到下一个模型 |
-| `app.model.cycleBackward` | `shift+ctrl+p` | 切换到上一个模型 |
+| `app.model.cycleBackward` | `shift+ctrl+p`（Windows 和 WSL 上为 `alt+p`） | 切换到上一个模型 |
 | `app.thinking.cycle` | `shift+tab` | 轮换推理级别 |
 | `app.thinking.toggle` | `ctrl+t` | 折叠或展开推理块 |
 
@@ -132,9 +157,9 @@
 | 快捷键 ID | 默认按键 | 说明 |
 |--------|---------|-------------|
 | `app.tools.expand` | `ctrl+o` | 折叠或展开工具输出 |
-| `app.message.copy` | `ctrl+x` | 复制最后一条助手消息，或 `/tree` 中选中的消息 |
-| `app.message.followUp` | `alt+enter` | 将后续消息加入队列 |
-| `app.message.dequeue` | `alt+up` | 将队列中的消息恢复到编辑器 |
+| `app.message.copy` | `ctrl+x` | 在 `/tree` 中复制所选消息；其他情况下复制最后一条助手消息，或在关闭 `fullscreenCopyOnSelect` 时复制当前全屏文本选择 |
+| `app.message.followUp` | `alt+enter`（Windows 和 WSL 上为 `ctrl+q`） | 将后续消息加入队列 |
+| `app.message.dequeue` | `alt+up`（Windows 和 WSL 上为 `alt+q`） | 将队列中的消息恢复到编辑器 |
 
 ### 会话树导航
 
@@ -171,8 +196,8 @@
 
 ```json
 {
-  "tui.editor.cursorUp": ["up", "ctrl+p"],
-  "tui.editor.cursorDown": ["down", "ctrl+n"],
+  "tui.editor.historyPrevious": "ctrl+p",
+  "tui.editor.historyNext": "ctrl+n",
   "tui.editor.deleteWordBackward": ["ctrl+w", "alt+backspace"]
 }
 ```
@@ -185,8 +210,8 @@
 
 ```json
 {
-  "tui.editor.cursorUp": ["up", "ctrl+p"],
-  "tui.editor.cursorDown": ["down", "ctrl+n"],
+  "tui.editor.historyPrevious": "ctrl+p",
+  "tui.editor.historyNext": "ctrl+n",
   "tui.editor.cursorLeft": ["left", "ctrl+b"],
   "tui.editor.cursorRight": ["right", "ctrl+f"],
   "tui.editor.cursorWordLeft": ["alt+left", "alt+b"],

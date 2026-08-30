@@ -134,6 +134,29 @@ RPC 模式采用严格的 JSONL 语义，只使用 LF（`\n`）作为记录分�
 {"type": "response", "command": "abort", "success": true}
 ```
 
+#### clear_queue
+
+清空排队中的引导消息和后续消息，并返回其文本。
+
+```json
+{"type": "clear_queue"}
+```
+
+响应：
+```json
+{
+  "type": "response",
+  "command": "clear_queue",
+  "success": true,
+  "data": {
+    "steering": ["Change direction"],
+    "followUp": ["Summarize when finished"]
+  }
+}
+```
+
+要实现交互式 Escape 行为，应先发送 `clear_queue`，再发送 `abort`，然后把返回的文本恢复到客户端编辑器。如果队列中仍有消息，`abort` 会继续处理这些消息。
+
 #### new_session
 
 创建全新会话。`session_before_switch` 扩展事件处理器可以取消该操作。
@@ -914,17 +937,23 @@ drwxr-xr-x ...
 
 ### message_update（流式）
 
-助手消息流式生成期间发出，同时包含部分消息和流式增量事件。
+助手消息流式生成期间发出；只包含增量事件，不再包含累计消息快照。
 
 ```json
 {
   "type": "message_update",
-  "message": {...},
+  "usage": {
+    "input": 100,
+    "output": 1,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "totalTokens": 101,
+    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+  },
   "assistantMessageEvent": {
     "type": "text_delta",
     "contentIndex": 0,
-    "delta": "Hello ",
-    "partial": {...}
+    "delta": "Hello "
   }
 }
 ```
@@ -933,26 +962,33 @@ drwxr-xr-x ...
 
 | 类型 | 说明 |
 |------|------|
-| `start` | 消息生成开始 |
 | `text_start` | 文本内容块开始 |
 | `text_delta` | 文本内容增量 |
 | `text_end` | 文本内容块结束 |
 | `thinking_start` | 思考内容块开始 |
 | `thinking_delta` | 思考内容增量 |
 | `thinking_end` | 思考内容块结束 |
-| `toolcall_start` | 工具调用开始 |
+| `toolcall_start` | 工具调用开始（包含 `id` 和 `toolName`） |
 | `toolcall_delta` | 工具调用参数增量 |
 | `toolcall_end` | 工具调用结束（包含完整 `toolCall` 对象） |
-| `done` | 消息完成（原因：`"stop"`、`"length"`、`"toolUse"`） |
-| `error` | 发生错误（原因：`"aborted"`、`"error"`） |
 
 文本响应流式传输示例：
 ```json
-{"type":"message_update","message":{...},"assistantMessageEvent":{"type":"text_start","contentIndex":0,"partial":{...}}}
-{"type":"message_update","message":{...},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello","partial":{...}}}
-{"type":"message_update","message":{...},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":" world","partial":{...}}}
-{"type":"message_update","message":{...},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Hello world","partial":{...}}}
+{"type":"message_update","usage":{...},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
+{"type":"message_update","usage":{...},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello"}}
+{"type":"message_update","usage":{...},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":" world"}}
+{"type":"message_update","usage":{...},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Hello world"}}
 ```
+
+顶层 `usage` 字段包含提供商最近一次报告的累计用量。如果提供商不在流式过程中报告用量，它可能一直为零，直到消息完成。
+
+工具调用开始示例：
+
+```json
+{"type":"message_update","usage":{...},"assistantMessageEvent":{"type":"toolcall_start","contentIndex":1,"id":"call_abc123","toolName":"write"}}
+```
+
+`message_update` 有意省略旧版累计 `message` 字段和 `assistantMessageEvent.partial`。需要实时部分消息的客户端，应从 `message_start` 开始，按 `contentIndex` 汇总后续事件；`message_end.message` 才是权威状态。对于工具调用，`toolcall_start` 提供调用的 `id` 与 `toolName`，客户端应缓冲 `toolcall_delta.delta` 作为参数；`toolcall_end.toolCall` 包含完成后的调用。
 
 ### bash_execution_update
 
@@ -1362,6 +1398,7 @@ drwxr-xr-x ...
 - [`packages/ai/src/types.ts`](../../ai/src/types.ts)：`Model`、`UserMessage`、`AssistantMessage`、`ToolResultMessage`
 - [`packages/agent/src/types.ts`](../../agent/src/types.ts)：`AgentMessage`、`AgentEvent`
 - [`src/core/messages.ts`](../src/core/messages.ts)：`BashExecutionMessage`
+- [`src/modes/json-event.ts`](../src/modes/json-event.ts)：`JsonAgentSessionEvent`
 - [`src/modes/rpc/rpc-types.ts`](../src/modes/rpc/rpc-types.ts)：RPC 命令/响应类型和扩展 UI 请求/响应类型
 
 ### Model

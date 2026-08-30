@@ -53,6 +53,8 @@ llama-server \
 
 输入路由器 URL 和可选的 API 密钥。默认 URL 为 `http://127.0.0.1:8080`。
 
+如果路由器使用 `--no-models-autoload` 启动，`/login llama.cpp` 只会保存连接信息。请先运行 `/llama` 加载模型，再用 `/model` 为当前会话选择已加载的模型。
+
 也可以通过环境变量配置同样的内容，无需运行 `/login`：
 
 ```bash

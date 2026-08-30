@@ -2,9 +2,38 @@
 
 Pi 使用 [Kitty 键盘协议](https://sw.kovidgoyal.net/kitty/keyboard-protocol/)可靠识别修饰键。多数现代终端都支持该协议，但有些终端需要额外配置。
 
-## Kitty、iTerm2
+## 终端能力覆盖
+
+Pi 会自动检测 OSC 8 超链接、内联图片协议和真彩色。如果终端代理或多路复用器导致检测失败，可使用以下高级覆盖项：
+
+| 能力 | 环境变量 | JSON 设置 |
+|------------|----------------------|--------------|
+| OSC 8 超链接 | `PI_HYPERLINKS=1\|0\|auto` | `terminal.hyperlinks: true\|false\|"auto"` |
+| 内联图片 | `PI_IMAGE_PROTOCOL=kitty\|iterm2\|none\|auto` | `terminal.images: "kitty"\|"iterm2"\|false\|"auto"` |
+| 真彩色 | `PI_TRUE_COLOR=1\|0\|auto` | `terminal.trueColor: true\|false\|"auto"` |
+
+设置优先于环境变量；未设置或使用 `auto` 时，仍采用自动检测。只能强制开启完整终端链路确实支持的能力，否则不受支持的转义序列可能破坏显示。
+
+## Kitty
 
 无需配置即可使用。
+
+## iTerm2
+
+### 普通 TUI 模式
+
+无需配置即可使用。
+
+### 全屏 TUI 模式
+
+Pi 会接管视口，因此 iTerm2 会发送鼠标滚轮事件，而不是滚动自身的回滚缓冲区。iTerm2 默认的触控板快速滚动行为可能丢失大部分加速滚动量，导致全屏模式比普通模式滚动慢得多。
+
+如果快速滚动手势在全屏模式下一次只能移动约一行：
+
+1. 打开 **iTerm2 → Settings → Advanced**。
+2. 搜索 **Trackpad scrolls fast?**，并设为 **No**。
+
+这是 iTerm2 全局生效的规避方案，也可能改变原生触控板滚动行为。底层问题记录在 [iTerm2 issue 9619](https://gitlab.com/gnachman/iterm2/-/work_items/9619)。
 
 ## Apple Terminal
 
@@ -31,6 +60,10 @@ keybind = shift+enter=text:\n
 如果添加该映射只是为了使用 Claude Code 2.x 或更高版本，可以将其删除；但在 tmux 中使用 Claude Code 时仍需保留。
 
 Pi 默认将 `Ctrl+J` 绑定为换行的别名，因此在 tmux 中，即使通过上述映射转发，`Shift+Enter` 仍能正常换行，无需额外配置 Pi。
+
+### 全屏 TUI 模式
+
+全屏模式下链接仍可点击，但 Pi 捕获鼠标输入时，Ghostty 不会显示悬停下划线或左下角 URL 预览。在 macOS 上按住 `Shift+Command`，或在 Linux 上按住 `Shift+Ctrl`，即可使用 Ghostty 的原生链接处理。
 
 ## WezTerm
 
@@ -100,7 +133,15 @@ VS Code 1.109.5 及以上版本默认会在集成终端中启用 Kitty 键盘协
 
 ## Windows Terminal
 
-在 `settings.json` 中添加以下内容，将 Pi 使用的带修饰键 Enter 转发给应用程序。可以按 Ctrl+Shift+,，或依次选择“设置 → 打开 JSON 文件”打开该文件：
+Pi 在原生 Windows 或 WSL 中采用 Windows 风格快捷键：
+
+- `Alt+V` 粘贴图片或剪贴板文本。
+- 全屏模式中，`Ctrl+F` 搜索对话记录，`Ctrl+Up`/`Ctrl+Down` 在带标记的消息之间跳转。
+- `Alt+P` 切换到上一个模型。
+- 原生 Windows 使用 `Ctrl+Z` 撤销编辑；WSL 使用 `Alt+Z`，以便保留 `Ctrl+Z` 挂起 Pi。
+- `Ctrl+Q` 将后续消息加入队列，`Alt+Q` 恢复队列中的消息。
+
+在 `settings.json` 中加入以下内容，把用于插入新行的 `Shift+Enter` 转发给应用程序。可以按 Ctrl+Shift+,，或依次选择“设置 → 打开 JSON 文件”打开该文件：
 
 ```json
 {
@@ -108,20 +149,14 @@ VS Code 1.109.5 及以上版本默认会在集成终端中启用 Kitty 键盘协
     {
       "command": { "action": "sendInput", "input": "\u001b[13;2u" },
       "keys": "shift+enter"
-    },
-    {
-      "command": { "action": "sendInput", "input": "\u001b[13;3u" },
-      "keys": "alt+enter"
     }
   ]
 }
 ```
 
-- `Shift+Enter` 用于插入新行。
-- Windows Terminal 默认将 `Alt+Enter` 绑定为全屏，因此 Pi 无法收到 `Alt+Enter`，也就不能用它把消息加入后续队列。
-- 将 `Alt+Enter` 重新映射到 `sendInput` 后，Windows Terminal 会把真实的组合键转发给 Pi。
+Windows Terminal 默认将 `Alt+Enter` 绑定为全屏。如果仍想用它代替 Pi 在 Windows 上默认的 `Ctrl+Q` 将后续消息加入队列，请配置 Windows Terminal 转发该按键，并在 Pi 中把 `app.message.followUp` 绑定为 `alt+enter`。
 
-如果已有 `actions` 数组，只需将这些对象加入其中。如果原来的全屏行为仍然存在，请完全关闭并重新打开 Windows Terminal。
+如果已有 `actions` 数组，只需加入该对象。修改设置后，请完全关闭并重新打开 Windows Terminal。
 
 ## xfce4-terminal、terminator
 
