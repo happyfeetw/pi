@@ -129,7 +129,7 @@ pi @src/app.ts @src/app.test.ts "Review these together"
 
 ### 切换模型
 
-使用 `/model` 或 Ctrl+L 选择模型。使用 Shift+Tab 轮换推理级别。使用 Ctrl+P / Shift+Ctrl+P 在限定范围内的模型之间切换。
+使用 `/model` 或 Ctrl+L 为当前会话选择模型；在模型选择器中按 Ctrl+S，可把高亮模型保存为启动默认值。使用 `/thinking` 为当前会话选择思考级别；在该选择器中按 Ctrl+S，可保存启动时的默认思考级别。使用 Shift+Tab 轮换思考级别，使用 Ctrl+P / Shift+Ctrl+P 在限定范围内的模型之间切换。
 
 ### 稍后继续
 

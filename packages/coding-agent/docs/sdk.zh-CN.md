@@ -519,7 +519,7 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 指定要启用的内置工具：
 
-- 内置工具名称：`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`
+- 内置工具名称：`read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls`
 - 默认内置工具：`read`、`bash`、`edit`、`write`
 - `noTools: "all"` 禁用全部工具
 - `noTools: "builtin"` 禁用默认内置工具，但保留扩展和自定义工具
@@ -538,6 +538,11 @@ const { session } = await createAgentSession({
 // Pick specific tools
 const { session } = await createAgentSession({
   tools: ["read", "bash", "grep"],
+});
+
+// Use PowerShell instead of Bash on Windows
+const { session } = await createAgentSession({
+  tools: ["read", "powershell", "edit", "write"],
 });
 
 // Disable one tool while keeping the rest available
@@ -1196,7 +1201,7 @@ SettingsManager
 // Tool factories
 createCodingTools
 createReadOnlyTools
-createReadTool, createBashTool, createEditTool, createWriteTool
+createReadTool, createBashTool, createPowerShellTool, createEditTool, createWriteTool
 createGrepTool, createFindTool, createLsTool
 
 // Types

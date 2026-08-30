@@ -1,17 +1,18 @@
 # Pi 从入门到二次开发：基于当前源码的完整教程
 
-<!-- tutorial-version: 2.0.0 -->
+<!-- tutorial-version: 2.1.0 -->
 
 > 本教程面向希望使用、扩展或嵌入 Pi 的中文开发者。内容以当前仓库源码为准，配合仓库中的中英文文档进行解释，而不是只复述产品介绍。
 >
-> 教程版本：`v2.0.0`
+> 教程版本：`v2.1.0`
 >
-> 源码审校基线：最新 `[Unreleased]`，上游提交 `a1f955e9f47fd3379b44f4aace65ab916c80519a`，2026-08-23。
+> 源码审校基线：最新 `[Unreleased]`，上游提交 `853a80d26c90a14c1886f0ebb8ffaae133ca2185`，2026-08-30。
 
 ## 修订记录
 
 | 版本 | 日期 | 源码基线 | 修订说明 | 对应课件 |
 |---|---|---|---|---|
+| `v2.1.0` | 2026-08-30 | `853a80d26c90` | 新增公开 Windows PowerShell 工具、模型与思考级别的会话态/启动默认值分离、终端能力覆盖与全屏选择复制开关、扩展 UI 等待事件、RPC 队列清理，以及工具结果后的同轮次自动压缩时机。 | [pi-course-v2.1.0.zh-CN.pptx](pi-course-v2.1.0.zh-CN.pptx) |
 | `v2.0.0` | 2026-08-23 | `a1f955e9f47f` | 重大认知模型更新：Harness 已从两份候选设计收敛为可恢复实现规范，以不可变 entry、可变 register、用量账本、lane、总量 `op.state` 和 effect sandwich 为核心；补充独立会话搜索、类型化遥测、模型目录缓存/刷新、TUI 全文搜索与 Mermaid 渲染，并同步协议 v1 与传输层认证边界。 | [pi-course-v2.0.0.zh-CN.pptx](pi-course-v2.0.0.zh-CN.pptx) |
 | `v1.4.0` | 2026-08-03 | `f0deb8dd8e96` | 更新 Harness 会话持久化公共 API：用具体 `InMemorySessionRepository`、`JsonlSessionRepository`、`SqliteSessionRepository` 取代调用方持有 `SessionStore` 的组合方式；说明 repository 生命周期、独立搜索投影，并区分 effects/generator 两份 Harness v2 候选设计。 | [pi-course-v1.4.0.zh-CN.pptx](pi-course-v1.4.0.zh-CN.pptx) |
 | `v1.3.0` | 2026-08-02 | `aa0ec808b970` | 新增 Harness 会话的有界分支查询机制，说明查询边界、过滤、顺序与数量限制；补充 SQLite `branch_tips` 与可校验、可修复的派生分支缓存。 | [pi-course-v1.3.0.zh-CN.pptx](pi-course-v1.3.0.zh-CN.pptx) |
@@ -136,6 +137,8 @@ pi
 pi --list-models
 ```
 
+`/model` 和 `/thinking` 改变的是当前会话状态，不会自动改写下次启动的默认值。在两个选择器中按 Ctrl+S，才会分别保存启动模型或启动思考级别；逐模型启动思考级别保存在 `modelThinkingLevels` 中。
+
 ### 3.4 第一次安全会话
 
 进入目标项目：
@@ -176,7 +179,7 @@ pi -p @README.md "用中文概括这个项目，并列出可验证的启动命�
 | `edit` | 以补丁方式修改文件 |
 | `write` | 创建或覆盖文件 |
 
-另外还有 `grep`、`find`、`ls` 等内置只读工具，可通过 `--tools` 显式启用。
+另外还有 `grep`、`find`、`ls` 等内置只读工具，可通过 `--tools` 显式启用。Windows 还提供可选的 `powershell` 工具：它优先使用 `pwsh.exe`，找不到时使用 Windows PowerShell；可以用 `defaultTools` 或 SDK `tools` 让它替代 `bash`，也可以同时启用两者。编辑器中的 `!` 和 `!!` 命令仍走 Bash。
 
 ## 4. 选择正确的运行方式
 
@@ -219,9 +222,11 @@ pi --tui-mode fullscreen
 
 也可以在 `/settings` 中把 `tuiMode` 设为 `fullscreen`，并立即切换；`fullscreenExitOutput` 决定退出时打印完整 transcript（对话记录），还是恢复原屏幕且只打印恢复提示。
 
-`TuiAltScreen` 进入终端备用缓冲区，把 header、已加载资源和消息组成可滚动的对话记录；排队消息、工作状态、扩展挂件、编辑器和页脚组成固定在底部的 dock（停靠区）。它支持鼠标滚轮或触控板、可配置的翻页与消息标记跳转、OSC 8 链接点击、边缘自动滚动选择，以及拖动选择后通过 OSC 52 复制。流式输出到达底部时会自动跟随；用户向上滚动后，新增内容不会抢走当前视口。退出时 Pi 会恢复主缓冲区，并打印完整的最终文档。
+`TuiAltScreen` 进入终端备用缓冲区，把 header、已加载资源和消息组成可滚动的对话记录；排队消息、工作状态、扩展挂件、编辑器和页脚组成固定在底部的 dock（停靠区）。它支持鼠标滚轮或触控板、可配置的翻页与消息标记跳转、OSC 8 链接点击、边缘自动滚动选择，以及拖动选择后通过 OSC 52 复制。`fullscreenCopyOnSelect=false` 会保留选择而不立即复制，此时 Ctrl+X 优先复制当前选择。流式输出到达底部时会自动跟随；用户向上滚动后，新增内容不会抢走当前视口。退出时 Pi 会恢复主缓冲区，并打印完整的最终文档。
 
 全屏滚动条由 `fullscreenScrollbar` 控制：`auto` 在滚动时暂时显示，`always` 保留最右侧一列并持续显示，`hidden` 隐藏。`Ctrl+Shift+F` 可搜索已渲染 transcript；主题的 `searchMatchBg`、`searchMatchText` 和 `scrollbarThumb` 都有兼容回退值。
+
+Pi 会自动检测 OSC 8 超链接、Kitty/iTerm2 图片协议和真彩色。终端代理或多路复用器让检测失真时，可以通过 `terminal.hyperlinks`、`terminal.images`、`terminal.trueColor`，或对应的 `PI_HYPERLINKS`、`PI_IMAGE_PROTOCOL`、`PI_TRUE_COLOR` 环境变量覆盖；设置优先于环境变量，`auto` 表示继续检测。强制开启终端链路不支持的能力可能破坏渲染。
 
 Markdown 的 Mermaid 图可通过 `markdown.mermaid` 设为 `off`、`final` 或 `streaming`；`streaming` 会在内容生成期间持续更新图表，`final` 只在代码块完成后渲染。
 
@@ -253,6 +258,8 @@ const alt: TUI = new TuiAltScreen(terminal);
 - `Alt+Up`：把排队消息取回编辑器。
 
 底层 `Agent` 为两类队列分别维护 `all` 或 `one-at-a-time` 投递方式。
+
+Windows 和 WSL 默认用 `Ctrl+Q` 加入 follow-up、`Alt+Q` 取回队列、`Alt+P` 切换到上一个模型；全屏搜索默认是 `Ctrl+F`。这些差异仍可通过普通快捷键配置覆盖。
 
 ## 5. 启动流程
 
@@ -693,6 +700,8 @@ flowchart LR
 4. 把 `custom_message`、`branch_summary`、`compaction` 转成可供模型使用的消息。
 5. 忽略只用于显示或扩展状态的 `custom`、`label`、`session_info`。
 
+自动压缩不只发生在新用户提示词之前或一次底层运行结束后。工具结果写入上下文后，如果同一次智能体运行还要发起下一次助手请求，Pi 会先检查阈值，必要时在同一次运行内压缩并继续。终止型工具已经结束运行，且没有排队消息要求续接时，不会多做这次轮次间压缩。
+
 ### 9.5 `/tree`、`/fork`、`/clone`
 
 | 命令 | 是否新建文件 | 行为 |
@@ -1104,6 +1113,8 @@ sequenceDiagram
 
 扩展命令会在普通提示词处理前检查；一旦命中，命令处理器可以直接完成操作，不必把命令文本发送给模型。
 
+`ctx.ui.select()`、`confirm()`、`input()`、`editor()` 和 `custom()` 周围会发送 `ui_prompt_start` / `ui_prompt_end`。它们是尽力而为、不会阻塞 UI 的通知事件；嵌套提示合并成一个最外层等待区间，适合让宿主把状态从“运行中”准确切换为“等待用户”。
+
 ## 13. 用 SDK 嵌入 Pi
 
 ### 13.1 最小示例
@@ -1264,7 +1275,8 @@ sequenceDiagram
 4. 做流量控制；Pi 会等待原始 stdout 的背压。
 5. 扩展请求交互时，宿主要返回 `extension_ui_response`。
 6. 切换会话后，RPC 运行时会重新绑定扩展和事件订阅。
-7. `--no-tools` 只移除模型可调用的工具，不能阻止宿主直接发送 RPC `bash` 命令；如果宿主不应拥有执行能力，必须在宿主协议层和操作系统权限层同时限制。
+7. 要模拟交互式 Escape，先发送 `clear_queue` 取回并清空 steering/follow-up 文本，再发送 `abort`，最后把文本恢复到客户端编辑器；只发 `abort` 时，剩余队列仍可能继续运行。
+8. `--no-tools` 只移除模型可调用的工具，不能阻止宿主直接发送 RPC `bash` 命令；如果宿主不应拥有执行能力，必须在宿主协议层和操作系统权限层同时限制。
 
 ### 14.3 `pi-protocol`、Client/Server 与现行 RPC 的边界
 
@@ -1323,7 +1335,7 @@ flowchart LR
     Load --> Process[Pi 进程]
     Skip --> Process
     Model[模型输出] --> Process
-    Process --> Tools[bash / write / edit / read]
+    Process --> Tools[bash / powershell / write / edit / read]
     Tools --> OS[操作系统用户权限范围]
     Sandbox[容器 / VM / 微型虚拟机] -. 真正的隔离边界 .-> OS
 ```
@@ -1486,16 +1498,18 @@ pi --no-extensions
 6. `custom` 不进模型上下文，`custom_message` 会进入。
 7. SDK 适合同进程 Node.js 集成，RPC 适合跨进程和跨语言集成。
 8. `prompt` 的 RPC 成功响应不是任务完成信号，`agent_settled` 才是。
-9. 默认交互模式使用 `TuiMainScreen`；`pi --tui-mode fullscreen` 启用带可滚动、可全文搜索对话记录和固定底部停靠区的 `TuiAltScreen`。
+9. 默认交互模式使用 `TuiMainScreen`；`pi --tui-mode fullscreen` 启用带可滚动、可全文搜索对话记录和固定底部停靠区的 `TuiAltScreen`，并可关闭选择即复制。
 10. `registerMarkdownTransformer()` 只改 TUI 显示，不改会话或模型上下文。
 11. `pi-protocol` 已由实验性的 `PiClient` 和 `PiServer` 使用，但它们尚未替换现行 JSONL RPC 或旧 server CLI。
 12. Durable Harness 的权威数据只有不可变 entries、可变 registers 和追加式 usage ledger；索引与搜索都是派生投影。
 13. Lane 是单写者会话内部的并行操作域；`op.state` 是恢复所需的总量程序计数器。
 14. Provider 和真实工具调用都采用“意图提交 → 外部效果 → 落定提交”；不确定工具只有 `replay: "safe"` 才可重放。
 15. `AgentHarness.close()` 保留可恢复操作；业务取消应调用 `abort()`。
-16. 项目信任不是沙箱。
-17. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
-18. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
+16. `/model`、`/thinking` 默认只改当前会话；Ctrl+S 才保存启动默认值。
+17. RPC 客户端恢复 Escape 行为时，应先 `clear_queue` 再 `abort`。
+18. 项目信任不是沙箱。
+19. `stopReason` 用于跨提供商控制流，`rawStopReason` 用于提供商诊断。
+20. 不可信任务必须依赖容器、虚拟机或其他操作系统级隔离。
 
 ## 21. 中英文文档与当前源码的已知漂移
 

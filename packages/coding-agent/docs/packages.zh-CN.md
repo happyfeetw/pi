@@ -38,7 +38,7 @@ pi update npm:@foo/bar      # update one package
 pi update --extension npm:@foo/bar
 ```
 
-这些命令用于管理 Pi 包；`pi update` 还可以更新 Pi CLI 本身。卸载 Pi 本体的方法参阅[快速入门](quickstart.zh-CN.md#卸载)。
+这些命令用于管理 Pi 包；`pi update` 还可以更新 Pi CLI 本身。对于由实验性安装器管理的安装，`pi update` 会把经过精确版本检查的版本安装到使用锁文件的暂存发布目录，验证通过后才切换生效；更新失败时，当前版本保持不变。受管理的安装不支持 `--force`，需要修复时请重新运行安装器。卸载 Pi 本体的方法参阅[快速入门](quickstart.zh-CN.md#卸载)。
 
 `install` 和 `remove` 默认写入用户设置（`~/.pi/agent/settings.json`）。使用 `-l` 可改为写入项目设置（`.pi/settings.json`）。项目设置可以与团队共享；项目获得信任后，Pi 会在启动时自动安装缺失的包。
 
@@ -131,7 +131,7 @@ pi install git:git@github.com:user/repo@v1.0.0
 }
 ```
 
-路径均以包根目录为基准。数组支持 glob 模式和 `!exclusions` 排除项。
+路径均以包根目录为基准。数组支持 glob 模式和 `!exclusions` 排除项。正向清单 glob 会按字典序发现可见路径；点号开头的路径应直接列出。如果 glob 需要穿过符号链接继续匹配，请直接列出该符号链接指向的资源根目录。
 
 ### 展示页元数据
 

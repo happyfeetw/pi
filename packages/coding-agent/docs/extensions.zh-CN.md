@@ -580,6 +580,24 @@ pi.on("agent_settled", async (_event, ctx) => {
 });
 ```
 
+#### ui_prompt_start / ui_prompt_end
+
+这两个只通知的生命周期事件包围面向用户且会阻塞的扩展 UI 提示。`ctx.ui.select()`、`ctx.ui.confirm()`、`ctx.ui.input()`、`ctx.ui.editor()` 和 `ctx.ui.custom()` 都会触发它们，使宿主或状态集成能够报告“等待用户”，而不是笼统地显示“运行中”。
+
+嵌套或重叠的提示会合并为一个最外层等待区间。处理器按尽力而为原则调用；显示或关闭提示前不会等待处理器完成。
+
+```typescript
+pi.on("ui_prompt_start", async (event, ctx) => {
+  // event.reason === "ui_prompt"
+  // event.kind: "select" | "confirm" | "input" | "editor" | "custom"
+  // event.title: prompt title when available
+});
+
+pi.on("ui_prompt_end", async (event, ctx) => {
+  // Pi is no longer waiting on that UI prompt span.
+});
+```
+
 #### turn_start / turn_end
 
 每个轮次触发一次；一个轮次包括一次大语言模型响应和工具调用。
@@ -2059,7 +2077,7 @@ pi.registerTool({
 
 ### 覆盖内置工具
 
-扩展可以注册同名工具来覆盖内置工具（`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`）。交互模式会显示警告。
+扩展可以注册同名工具来覆盖内置工具（`read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find`、`ls`）。交互模式会显示警告。
 
 ```bash
 # Extension's read tool replaces built-in read
@@ -2083,6 +2101,7 @@ pi --no-builtin-tools -e ./my-extension.ts
 内置工具实现：
 - [read.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/read.ts)：`ReadToolDetails`
 - [bash.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/bash.ts)：`BashToolDetails`
+- [powershell.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/powershell.ts)：`PowerShellToolDetails`
 - [edit.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/edit.ts)
 - [write.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/write.ts)
 - [grep.ts](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/src/core/tools/grep.ts)：`GrepToolDetails`
@@ -2118,11 +2137,11 @@ pi.registerTool({
 });
 ```
 
-**操作接口：** `ReadOperations`、`WriteOperations`、`EditOperations`、`BashOperations`、`LsOperations`、`GrepOperations`、`FindOperations`
+**操作接口：** `ReadOperations`、`WriteOperations`、`EditOperations`、`BashOperations`、`PowerShellOperations`、`LsOperations`、`GrepOperations`、`FindOperations`
 
 处理 `user_bash` 时，扩展可复用 Pi 的本地 Shell 后端 `createLocalBashOperations()`，无需自行实现本地进程启动、Shell 解析和进程树终止。
 
-Bash 工具也支持 spawn 钩子，可在执行前调整命令、工作目录或环境变量：
+`bash` 和 `powershell` 工具也支持 spawn 钩子，可在执行前调整命令、工作目录或环境变量：
 
 ```typescript
 import { createBashTool } from "@earendil-works/pi-coding-agent";
@@ -2136,7 +2155,7 @@ const bashTool = createBashTool(cwd, {
 });
 ```
 
-`createBashTool()` 通过 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL` 向命令暴露当前会话。注入发生在 `spawnHook` 前，因此钩子会在 `env` 中收到这些值；像示例一样展开现有环境即可保留。设置 `exposeSessionEnvironment: false` 可禁用：
+`createBashTool()` 和 `createPowerShellTool()` 通过 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL` 向命令暴露当前会话。注入发生在 `spawnHook` 前，因此钩子会在 `env` 中收到这些值；像示例一样展开现有环境即可保留。设置 `exposeSessionEnvironment: false` 可禁用：
 
 ```typescript
 const bashTool = createBashTool(cwd, {
@@ -2144,7 +2163,7 @@ const bashTool = createBashTool(cwd, {
 });
 ```
 
-变量语义参见[会话环境变量](environment-variables.zh-CN.md#bash-工具的会话环境变量)。包含 `--ssh` 参数的完整 SSH 示例参见 [ssh.ts](../examples/extensions/ssh.ts)。
+变量语义参见[Shell 工具的会话环境](environment-variables.zh-CN.md#shell-工具的会话环境)。包含 `--ssh` 参数的完整 SSH 示例参见 [ssh.ts](../examples/extensions/ssh.ts)。
 
 ### 输出截断
 

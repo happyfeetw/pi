@@ -35,6 +35,8 @@ contextTokens > contextWindow - reserveTokens
 
 `reserveTokens` 默认为 16384，可在 `~/.pi/agent/settings.json` 或 `<project-dir>/.pi/settings.json` 中配置，用于为 LLM 响应预留空间。
 
+在一次包含多个轮次的智能体运行中，工具执行完毕且结果已经追加后，Pi 会在开始下一次助手响应前检查该阈值。如果超过阈值，Pi 会在同一次智能体运行内完成压缩，再用摘要和保留消息继续执行。如果刚完成的工具批次会终止运行，且没有排队消息要求继续响应，则跳过这次轮次间检查。Pi 还会在处理新的用户提示词之前，以及底层智能体运行结束后检查阈值。
+
 也可以使用 `/compact [instructions]` 手动触发；可选说明用于指定摘要重点。
 
 ### 工作原理

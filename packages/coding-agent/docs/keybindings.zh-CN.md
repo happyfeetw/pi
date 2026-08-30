@@ -70,7 +70,7 @@
 |--------|---------|-------------|
 | `tui.editor.yank` | `ctrl+y` | 粘贴最近删除的文本 |
 | `tui.editor.yankPop` | `alt+y` | 粘贴后在已删除文本之间轮换 |
-| `tui.editor.undo` | `ctrl+-` | 撤销上一次编辑 |
+| `tui.editor.undo` | `ctrl+-`（Windows 上为 `ctrl+z`；WSL 上为 `alt+z`） | 撤销上一次编辑 |
 
 ### TUI 剪贴板和选择
 
@@ -107,9 +107,9 @@
 | `tui.altScreen.halfPageDown` | *无* | 对话记录向下滚动半页 |
 | `tui.altScreen.lineUp` | *无* | 对话记录向上滚动一行 |
 | `tui.altScreen.lineDown` | *无* | 对话记录向下滚动一行 |
-| `tui.altScreen.previousPrompt` | `ctrl+shift+up` | 跳到上一条带标记的消息 |
-| `tui.altScreen.nextPrompt` | `ctrl+shift+down` | 跳到下一条带标记的消息 |
-| `tui.altScreen.search` | `ctrl+shift+f` | 搜索已渲染的对话记录 |
+| `tui.altScreen.previousPrompt` | `ctrl+shift+up`；Windows 和 WSL 另有 `ctrl+up` | 跳到上一条带标记的消息 |
+| `tui.altScreen.nextPrompt` | `ctrl+shift+down`；Windows 和 WSL 另有 `ctrl+down` | 跳到下一条带标记的消息 |
+| `tui.altScreen.search` | `ctrl+shift+f`（Windows 和 WSL 上为 `ctrl+f`） | 搜索已渲染的对话记录 |
 | `tui.altScreen.searchNext` | `enter`、`ctrl+g` | 搜索时选择下一个匹配项 |
 | `tui.altScreen.searchPrevious` | `shift+enter`、`ctrl+shift+g` | 搜索时选择上一个匹配项 |
 | `tui.altScreen.searchClose` | `escape` | 关闭对话记录搜索 |
@@ -125,7 +125,7 @@
 | `app.exit` | `ctrl+d` | 编辑器为空时退出 |
 | `app.suspend` | `ctrl+z`（Windows 上无默认值） | 挂起到后台 |
 | `app.editor.external` | `ctrl+g` | 在外部编辑器中打开（依次使用 `externalEditor`、`$VISUAL`、`$EDITOR`、Windows 上的 Notepad，或其他平台的 `nano`） |
-| `app.clipboard.pasteImage` | `ctrl+v`（Windows 上为 `alt+v`） | 从剪贴板粘贴图片或文本 |
+| `app.clipboard.pasteImage` | `ctrl+v`（Windows 和 WSL 上为 `alt+v`） | 从剪贴板粘贴图片或文本 |
 
 ### 会话
 
@@ -148,7 +148,7 @@
 |--------|---------|-------------|
 | `app.model.select` | `ctrl+l` | 打开模型选择器 |
 | `app.model.cycleForward` | `ctrl+p` | 切换到下一个模型 |
-| `app.model.cycleBackward` | `shift+ctrl+p` | 切换到上一个模型 |
+| `app.model.cycleBackward` | `shift+ctrl+p`（Windows 和 WSL 上为 `alt+p`） | 切换到上一个模型 |
 | `app.thinking.cycle` | `shift+tab` | 轮换推理级别 |
 | `app.thinking.toggle` | `ctrl+t` | 折叠或展开推理块 |
 
@@ -157,9 +157,9 @@
 | 快捷键 ID | 默认按键 | 说明 |
 |--------|---------|-------------|
 | `app.tools.expand` | `ctrl+o` | 折叠或展开工具输出 |
-| `app.message.copy` | `ctrl+x` | 复制最后一条助手消息，或 `/tree` 中选中的消息 |
-| `app.message.followUp` | `alt+enter` | 将后续消息加入队列 |
-| `app.message.dequeue` | `alt+up` | 将队列中的消息恢复到编辑器 |
+| `app.message.copy` | `ctrl+x` | 在 `/tree` 中复制所选消息；其他情况下复制最后一条助手消息，或在关闭 `fullscreenCopyOnSelect` 时复制当前全屏文本选择 |
+| `app.message.followUp` | `alt+enter`（Windows 和 WSL 上为 `ctrl+q`） | 将后续消息加入队列 |
+| `app.message.dequeue` | `alt+up`（Windows 和 WSL 上为 `alt+q`） | 将队列中的消息恢复到编辑器 |
 
 ### 会话树导航
 

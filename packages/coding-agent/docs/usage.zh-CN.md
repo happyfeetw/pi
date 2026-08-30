@@ -22,7 +22,7 @@
 | 引用文件 | 输入 `@` 模糊搜索项目文件 |
 | 路径补全 | 按 Tab 补全路径 |
 | 多行输入 | Shift+Enter；Windows Terminal 中也可使用 Ctrl+Enter |
-| 复制响应 | Ctrl+X 复制最后一条助手消息；在 `/tree` 中复制所选消息 |
+| 复制响应 | Ctrl+X 在 `/tree` 中复制所选消息；其他情况下复制最后一条助手消息，或在关闭 `fullscreenCopyOnSelect` 时复制当前全屏文本选择 |
 | 图片 | 使用 Ctrl+V（Windows 上为 Alt+V）粘贴，或拖入终端 |
 | Shell 命令 | `!command` 执行命令，并把输出发送给模型 |
 | 隐藏 Shell 命令 | `!!command` 执行命令，但不把输出发送给模型 |
@@ -38,9 +38,10 @@
 |---------|-------------|
 | `/login`、`/logout` | 管理 OAuth 或 API 密钥凭据 |
 | [`/llama`](llama-cpp.zh-CN.md) | 下载、加载和卸载 llama.cpp 路由器模型 |
-| `/model` | 切换模型 |
+| `/model` | 切换模型；在选择器中按 Ctrl+S 保存启动默认值 |
+| `/thinking` | 切换思考级别；在选择器中按 Ctrl+S 保存启动默认值 |
 | `/scoped-models` | 启用/禁用 Ctrl+P 轮换范围内的模型 |
-| `/settings` | 设置推理级别、主题、消息投递和传输方式 |
+| `/settings` | 设置主题、消息投递、传输方式和其他偏好 |
 | `/resume` | 从以往会话中选择 |
 | `/new` | 开始新会话 |
 | `/name <name>` | 设置会话显示名称 |
@@ -212,7 +213,7 @@ cat README.md | pi -p "Summarize this text"
 | `--no-builtin-tools`、`-nbt` | 禁用内置工具，但保留扩展/自定义工具 |
 | `--no-tools`、`-nt` | 禁用全部工具 |
 
-内置工具：`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`。
+内置工具：`read`、`bash`、`powershell`（Windows）、`edit`、`write`、`grep`、`find`、`ls`。
 
 ### 资源选项
 

@@ -134,6 +134,29 @@ RPC 模式采用严格的 JSONL 语义，只使用 LF（`\n`）作为记录分�
 {"type": "response", "command": "abort", "success": true}
 ```
 
+#### clear_queue
+
+清空排队中的引导消息和后续消息，并返回其文本。
+
+```json
+{"type": "clear_queue"}
+```
+
+响应：
+```json
+{
+  "type": "response",
+  "command": "clear_queue",
+  "success": true,
+  "data": {
+    "steering": ["Change direction"],
+    "followUp": ["Summarize when finished"]
+  }
+}
+```
+
+要实现交互式 Escape 行为，应先发送 `clear_queue`，再发送 `abort`，然后把返回的文本恢复到客户端编辑器。如果队列中仍有消息，`abort` 会继续处理这些消息。
+
 #### new_session
 
 创建全新会话。`session_before_switch` 扩展事件处理器可以取消该操作。

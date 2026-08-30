@@ -7,7 +7,7 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `~/.pi/agent/settings.json` | 全局（所有项目） |
 | `.pi/settings.json` | 项目（当前目录） |
 
-可以直接编辑文件，也可以通过 `/settings` 修改常用选项。
+可以直接编辑文件，也可以通过 `/settings` 修改常用选项。要在交互界面保存启动时使用的模型默认值，请打开 `/model`，在目标模型上按 Ctrl+S；要保存启动时的思考级别，请打开 `/thinking`，再按 Ctrl+S。
 
 ## 项目信任
 
@@ -27,9 +27,10 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 
 | 设置 | 类型 | 默认值 | 说明 |
 |---------|------|---------|-------------|
-| `defaultProvider` | string | - | 默认提供商（如 `"anthropic"`、`"openai"`） |
-| `defaultModel` | string | - | 默认模型 ID |
-| `defaultThinkingLevel` | string | - | `"off"`、`"minimal"`、`"low"`、`"medium"`、`"high"`、`"xhigh"`、`"max"` |
+| `defaultProvider` | string | - | 启动时使用的提供商（如 `"anthropic"`、`"openai"`；可在 `/model` 中按 Ctrl+S 保存，或手动编辑） |
+| `defaultModel` | string | - | 启动时使用的模型 ID（可在 `/model` 中按 Ctrl+S 保存，或手动编辑） |
+| `defaultThinkingLevel` | string | - | 启动时使用的思考级别（可在 `/thinking` 中按 Ctrl+S 保存，或手动编辑）：`"off"`、`"minimal"`、`"low"`、`"medium"`、`"high"`、`"xhigh"`、`"max"` |
+| `modelThinkingLevels` | object | - | 按 `"provider/modelId"` 键保存的逐模型启动思考级别；可在 `/settings` → Default thinking level per model 中配置，或手动编辑 |
 | `hideThinkingBlock` | boolean | `false` | 隐藏输出中的推理块 |
 | `showCacheMissNotices` | boolean | `false` | 提示词缓存出现显著未命中，以及使用上下文压缩或分支摘要时，在会话记录中显示通知 |
 | `thinkingBudgets` | object | - | 各推理级别的自定义 token 预算。Anthropic、Google 和 Bedrock 会原生使用；OpenAI 兼容模型需配置 `compat.thinkingTokenBudgetField`（或 `supportsThinkingTokenBudget`）才会使用。 |
@@ -68,6 +69,7 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `tuiMode` | string | `"regular"` | 交互式 TUI 模式：`"regular"` 或实验性的 `"fullscreen"`。在 `/settings` 中修改会立即生效；`--tui-mode` 可覆盖启动时的设置 |
 | `fullscreenExitOutput` | string | `"transcript"` | 全屏退出输出：`"transcript"` 打印最终对话记录和恢复提示，`"resume-hint"` 恢复原屏幕且只打印恢复提示；普通 TUI 模式下无效 |
 | `fullscreenScrollbar` | string | `"auto"` | 全屏对话记录滚动条：`"auto"` 在滚动时暂时显示，`"always"` 保留最右侧一列并持续显示，`"hidden"` 则隐藏；普通 TUI 模式下无效 |
+| `fullscreenCopyOnSelect` | boolean | `true` | 全屏模式下选择文本时自动复制。关闭后，所选文本保持高亮，按 Ctrl+X 才复制当前选择 |
 
 在 VS Code 中，应加入 `--wait`，让 Pi 等待编辑器退出后再继续：
 
@@ -181,6 +183,9 @@ Pi 使用 JSON 设置文件；项目设置会覆盖全局设置。
 | `terminal.showImages` | boolean | `true` | 在终端支持时显示图片 |
 | `terminal.imageWidthCells` | number | `60` | 内联图片的首选终端单元格宽度 |
 | `terminal.clearOnShrink` | boolean | `false` | 内容缩短时清除空行（可能引起闪烁） |
+| `terminal.hyperlinks` | boolean 或 `"auto"` | `"auto"` | 覆盖 OSC 8 超链接支持情况（高级选项，仅能编辑 JSON） |
+| `terminal.images` | string 或 boolean | `"auto"` | 用 `"kitty"`、`"iterm2"`、`false` 或 `"auto"` 覆盖图片协议支持情况（高级选项，仅能编辑 JSON） |
+| `terminal.trueColor` | boolean 或 `"auto"` | `"auto"` | 覆盖真彩色支持情况（高级选项，仅能编辑 JSON） |
 | `images.autoResize` | boolean | `true` | 将图片尺寸缩小到最多 2000×2000；适用于 `@file` 附件、`read`，以及工具返回的图片 |
 | `images.blockImages` | boolean | `false` | 阻止向 LLM 发送任何图片 |
 
@@ -220,11 +225,19 @@ JSON 中的 Windows 路径必须使用正斜杠或转义后的反斜杠：
 |---------|------|---------|-------------|
 | `defaultTools` | string[] | - | 初始启用的内置工具；省略时使用 Pi 的标准默认值 |
 
-`defaultTools` 选择启动时启用的内置工具。扩展和 SDK 的自定义工具仍保持启用：
+`defaultTools` 选择启动时启用的内置工具。扩展和 SDK 的自定义工具仍保持启用。可选内置工具包括 `read`、`bash`、`powershell`、`edit`、`write`、`grep`、`find` 和 `ls`：
 
 ```json
 {
   "defaultTools": ["bash", "edit", "write"]
+}
+```
+
+Windows 上可以用 `powershell` 替代 `bash`，也可以同时启用两者：
+
+```json
+{
+  "defaultTools": ["read", "powershell", "edit", "write"]
 }
 ```
 
@@ -311,6 +324,9 @@ JSON 中的 Windows 路径必须使用正斜杠或转义后的反斜杠：
   "defaultProvider": "anthropic",
   "defaultModel": "claude-sonnet-4-20250514",
   "defaultThinkingLevel": "medium",
+  "modelThinkingLevels": {
+    "anthropic/claude-sonnet-4-20250514": "high"
+  },
   "theme": "dark",
   "compaction": {
     "enabled": true,
